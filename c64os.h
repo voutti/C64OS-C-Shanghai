@@ -15,6 +15,7 @@
 #define MC_MNU   C64OS_SDK_APP_MC_MNU
 #define MC_MENQ  C64OS_SDK_APP_MC_MENQ
 #define MC_COL   C64OS_SDK_APP_MC_COL
+#define MC_MOUS  C64OS_SDK_APP_MC_MOUS
 #define MC_KPRT  C64OS_SDK_APP_MC_KPRT
 #define MC_RFLG  C64OS_SDK_APP_MC_RFLG
 #define MC_HMEM  C64OS_SDK_APP_MC_HMEM
@@ -126,6 +127,7 @@ static_assert(sizeof(struct C64OSGfxCtx) == C64OS_SDK_GFX_GBMAPPTR, "Graphics co
  * delivers printable keys to c64os_key(). */
 extern void c64os_draw_thunk(void);
 extern void c64os_kprnt_thunk(void);
+extern void c64os_mouse_thunk(void);
 
 /* KERNAL call wrappers */
 void os_layerpush(struct C64OSLayer *layer);
@@ -179,6 +181,8 @@ void c64os_draw(void);      /* layer draw notification */
 /* Printable key notification (layer kprnt via c64os_kprnt_thunk).
  * Return true when handled; false propagates the event. */
 bool c64os_key(char petscii);
+/* Mouse coordinates are bitmap pixels; flags retain event type/modifiers. */
+bool c64os_mouse(unsigned x, char y, char flags);
 
 /* Message handler. cmd is the message command, x its argument.
  * Return the value for the accumulator (e.g. menu enquiry state) and

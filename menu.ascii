@@ -1,5 +1,10 @@
-Shanghai;d
+Shanghai;i
 Fullscreen bitmap:0bb
 Split screen:0ss
 Next selection:0rr
+Pick tile:0pp
+Restart deal:0nn
+New deal:0dd
+Undo pair:0uu
+Hint:0hh
 Go Home:6h!

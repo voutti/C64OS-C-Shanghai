@@ -50,10 +50,10 @@
 #pragma region(zeropage, 0x32, 0x3f, , , {zeropage})
 #pragma region(appvec, 0x0900, 0x090a, , , {appvec})
 #pragma region(startup, 0x090a, 0x0960, , , {startup})
-#pragma region(main, 0x0960, 0x4400, , , {code, data, bss, stack})
+#pragma region(main, 0x0960, 0x5600, , , {code, data, bss, stack})
 /* One initialized byte above the stack: the emitted image then covers
  * code, data, bss and stack, so C64 OS allocates all their pages. */
-#pragma region(tail, 0x4400, 0x4401, , , {tail})
+#pragma region(tail, 0x5600, 0x5601, , , {tail})
 #pragma stacksize(512)
 #pragma heapsize(0)
 
@@ -87,6 +87,7 @@ static char ext_table[] = {
     C64OS_SDK_KERNAL_SERVICE_SETGFX_LINK, /* 36 */
     C64OS_SDK_KERNAL_SERVICE_SETFLAGS_LINK, /* 39 */
     C64OS_SDK_KERNAL_SERVICE_ALERT_LINK, /* 42 */
+    C64OS_SDK_KERNAL_INPUT_READMOUSE_LINK, /* 45 */
     0xff                /* terminator */
 };
 
@@ -96,6 +97,7 @@ static char c64os_slots[MAX_DEPTH * SLOT_LEN]; /* C registers per OS call depth 
 static char c64os_depth;
 static void *c64os_tgt;                        /* C target for c64os_enter */
 static char c64os_arg_a, c64os_arg_x, c64os_arg_y;
+static char c64os_mouse_empty;
 static char c64os_msg_cmd, c64os_msg_x, c64os_msg_ret, c64os_msg_handled;
 static char *c64os_stack_base;                 /* set by the init thunk */
 static char *c64os_stack_top;                  /* StackEnd: below static frames */
@@ -396,6 +398,19 @@ __asm c64os_sys_deqkprnt
 {
     jsr c64os_to_os
     jsr ext_table + 27
+    jmp c64os_from_os
+}
+
+__asm c64os_sys_readmouse
+{
+    jsr c64os_to_os
+    jsr ext_table + 45
+    sta c64os_arg_a
+    stx c64os_arg_x
+    sty c64os_arg_y
+    lda #0
+    rol
+    sta c64os_mouse_empty
     jmp c64os_from_os
 }
 
@@ -759,6 +774,14 @@ static void c64os_key_glue(void)
     c64os_msg_handled = (!empty && c64os_key(key)) ? 1 : 0;
 }
 
+static void c64os_mouse_glue(void)
+{
+    __asm volatile { jsr c64os_sys_readmouse }
+    c64os_msg_handled = !c64os_mouse_empty &&
+        c64os_mouse((unsigned)c64os_arg_x + ((c64os_arg_a & 0x80) ? 256 : 0),
+                     c64os_arg_y, c64os_arg_a);
+}
+
 __export void c64os_init_thunk(void)
 {
     __asm volatile {
@@ -813,8 +836,12 @@ __export void c64os_msg_thunk(void)
     .notflags:
         // Fullscreen input bypasses layer vectors and arrives as messages.
         cmp #MC_KPRT
-        bne .message
+        bne .notkey
         jmp c64os_kprnt_thunk
+    .notkey:
+        cmp #MC_MOUS
+        bne .message
+        jmp c64os_mouse_thunk
     .message:
         sta c64os_msg_cmd
         stx c64os_msg_x
@@ -864,6 +891,20 @@ __export void c64os_kprnt_thunk(void)
         lda c64os_msg_handled
         eor #1
         lsr               // carry clear when handled
+    }
+}
+
+__export void c64os_mouse_thunk(void)
+{
+    __asm volatile {
+        lda #<c64os_mouse_glue
+        sta c64os_tgt
+        lda #>c64os_mouse_glue
+        sta c64os_tgt + 1
+        jsr c64os_enter
+        lda c64os_msg_handled
+        eor #1
+        lsr
     }
 }
 

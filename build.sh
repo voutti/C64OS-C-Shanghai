@@ -39,7 +39,7 @@ else
 fi
 
 # The installed compiler crashes in its size optimizer on the graphics wrappers.
-"$OSCAR64" -g -n -O1 -tm=c64 -tf=bin -rt=c64os.c -o=build/main.bin main.c
+"$OSCAR64" -g -n -O1 -tm=c64 -tf=bin -rt=c64os.c -o=build/main.bin main.c game.c
 
 python3 - "$BUNDLE" <<'PY'
 import sys
