@@ -40,14 +40,24 @@ static void fixed_deal(void)
 {
     static const unsigned char widths[] = {12, 8, 4, 2};
     static const unsigned char heights[] = {8, 4, 3, 2};
-    unsigned char index = 0;
+    static const unsigned char types[] = {
+        0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17,
+        18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26,
+        27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 32, 32, 33, 33, 34, 36, 38, 40
+    };
+    unsigned char index = 0, pair = 0;
     game_new(&game, 1);
     for (unsigned z = 0; z < 4; z++)
-        for (unsigned y = 0; y < heights[z]; y++)
-            for (unsigned x = 0; x < widths[z]; x++) {
-                unsigned pair = x < widths[z] / 2 ? x : widths[z] - 1 - x;
-                game.tiles[index++].type = (y * (widths[z] / 2) + pair + z) % 6;
+        for (unsigned y = 0; y < heights[z]; y++) {
+            for (unsigned x = 0; x < widths[z] / 2; x++) {
+                unsigned char type = types[pair];
+                game.tiles[index + x].type = type;
+                game.tiles[index + widths[z] - 1 - x].type = type + (pair >= 68);
+                pair++;
             }
+            index += widths[z];
+        }
 }
 
 static void check_reference(void)
@@ -67,6 +77,8 @@ static void check_reference(void)
 static void check_corner_removals(void)
 {
     fixed_deal();
+    game.tiles[11].type = game.tiles[95].type = GAME_DOTS;
+    game.tiles[10].type = game.tiles[94].type = GAME_DOTS + 1;
     cursor = selected = GAME_NONE;
     notice = "CHOOSE MATCHING TILE";
     render_bitmap();
@@ -142,7 +154,7 @@ static void check_undo_and_hints(void)
         second = hint_second;
         assert(first != second && first != GAME_NONE && second != GAME_NONE);
         assert(game_free(&game, first) && game_free(&game, second));
-        assert(game.tiles[first].type == game.tiles[second].type);
+        assert(game_match(game.tiles[first].type, game.tiles[second].type));
         assert(selected == GAME_NONE && cursor == GAME_NONE);
         assert(game.history_count == i);
         check_reference();
@@ -179,7 +191,8 @@ static void check_undo_and_hints(void)
     for (unsigned i = 0; i < GAME_TILES; i++)
         game.tiles[i].removed = true;
     game.tiles[0].removed = game.tiles[11].removed = false;
-    game.tiles[11].type = (game.tiles[0].type + 1) % 6;
+    game.tiles[0].type = GAME_DOTS;
+    game.tiles[11].type = GAME_BAMBOO;
     game.remaining = 2;
     render_bitmap();
     assert(!game_find_pair(&game, &first, &second));
@@ -191,13 +204,46 @@ static void check_undo_and_hints(void)
 }
 
 /* Independently find a solution using the public rules, not the deal PRNG. */
+static bool take_forced_pair(unsigned char z)
+{
+    unsigned char first[36], second[36];
+    bool blocked[36];
+    memset(first, GAME_NONE, sizeof(first));
+    memset(second, GAME_NONE, sizeof(second));
+    memset(blocked, 0, sizeof(blocked));
+    for (unsigned i = 0; i < GAME_TILES; i++)
+        if (game.tiles[i].z == z && !game.tiles[i].removed) {
+            unsigned char type = game.tiles[i].type;
+            unsigned char group = type >= 38 ? 35 : type >= 34 ? 34 : type;
+            if (!game_free(&game, i))
+                blocked[group] = true;
+            else if (first[group] == GAME_NONE)
+                first[group] = i;
+            else
+                second[group] = i;
+        }
+    for (unsigned i = 0; i < 36; i++)
+        if (!blocked[i] && second[i] != GAME_NONE) {
+            assert(game_remove(&game, first[i], second[i]));
+            return true;
+        }
+    return false;
+}
+
 static void solve_layer(unsigned char z)
 {
     unsigned char a = 0, b = 1, start = game.history_count;
+    bool forced[72];
     unsigned long attempts = 0;
     for (;;) {
         bool removed = false, remaining = false;
         assert(++attempts < 100000UL);
+        /* When every remaining tile of a kind is free, clearing it is safe.
+         * Do not enumerate permutations of these commuting removals. */
+        if (a == 0 && b == 1 && take_forced_pair(z)) {
+            forced[game.history_count - 1] = true;
+            continue;
+        }
         for (; a < GAME_TILES && !removed; a++, b = a + 1)
             if (game.tiles[a].z == z && game_free(&game, a))
                 for (; b < GAME_TILES; b++)
@@ -206,6 +252,7 @@ static void solve_layer(unsigned char z)
                         break;
                     }
         if (removed) {
+            forced[game.history_count - 1] = false;
             a = 0;
             b = 1;
             continue;
@@ -215,8 +262,10 @@ static void solve_layer(unsigned char z)
                 remaining = true;
         if (!remaining)
             return;
-        assert(game.history_count > start);
-        assert(game_undo(&game, &a, &b));
+        do {
+            assert(game.history_count > start);
+            assert(game_undo(&game, &a, &b));
+        } while (forced[game.history_count]);
         b++;
     }
 }
@@ -228,20 +277,23 @@ static void check_random_deals(void)
     static const unsigned short seeds[] = {0, 1, 2, 255, 256, 32768, 65535};
     unsigned char first, second;
     for (unsigned s = 0; s < sizeof(seeds) / sizeof(seeds[0]); s++) {
-        unsigned char counts[6] = {0};
+        unsigned char counts[GAME_FACES] = {0};
         bool changed = false;
         game_new(&game, seeds[s]);
         assert(game.remaining == GAME_TILES && !game.history_count);
         memcpy(initial, game.tiles, sizeof(initial));
         for (unsigned i = 0; i < GAME_TILES; i++) {
-            assert(game.tiles[i].type < 6 && !game.tiles[i].removed);
+            if (game.tiles[i].type >= GAME_FACES || game.tiles[i].removed)
+                printf("Seed %u tile %u: face %u removed %u\n", (unsigned)seeds[s], i,
+                       (unsigned)game.tiles[i].type, (unsigned)game.tiles[i].removed);
+            assert(game.tiles[i].type < GAME_FACES && !game.tiles[i].removed);
             counts[game.tiles[i].type]++;
             changed |= previous[i] != game.tiles[i].type;
             previous[i] = game.tiles[i].type;
         }
         assert(changed);
-        for (unsigned i = 0; i < 6; i++)
-            assert(counts[i] == 24);
+        for (unsigned i = 0; i < GAME_FACES; i++)
+            assert(counts[i] == (i < 34 ? 4 : 1));
         game_new(&game, seeds[s]);
         assert(!memcmp(initial, game.tiles, sizeof(initial)));
         for (int z = 3; z >= 0; z--)
@@ -286,6 +338,98 @@ static void check_random_deals(void)
     check_reference();
 }
 
+static void check_bonus_matching(void)
+{
+    unsigned char first, second;
+    for (unsigned a = 0; a < GAME_FACES; a++)
+        for (unsigned b = 0; b < GAME_FACES; b++) {
+            bool expected = a == b || (a >= 34 && a < 38 && b >= 34 && b < 38) ||
+                            (a >= 38 && b >= 38);
+            assert(game_match(a, b) == expected);
+        }
+    assert(!game_match(GAME_NONE, GAME_NONE));
+    for (unsigned group = 0; group < 3; group++) {
+        fixed_deal();
+        for (unsigned i = 0; i < GAME_TILES; i++)
+            game.tiles[i].removed = true;
+        game.tiles[0].removed = game.tiles[11].removed = false;
+        game.remaining = 2;
+        game.tiles[0].type = group == 1 ? GAME_SEASONS : GAME_FLOWERS;
+        game.tiles[11].type = group == 0 ? GAME_FLOWERS + 3 : GAME_SEASONS + 3;
+        cursor = selected = hint_first = hint_second = GAME_NONE;
+        notice = "CHOOSE MATCHING TILE";
+        render_bitmap();
+        if (group == 2) {
+            assert(!game_find_pair(&game, &first, &second));
+            assert(!game_remove(&game, 0, 11));
+            choose_tile(0);
+            choose_tile(11);
+            assert(game.remaining == 2 && selected == 0 && !game.history_count);
+        } else {
+            assert(c64os_key(ACTION_HINT));
+            assert(hint_first == 0 && hint_second == 11);
+            choose_tile(0);
+            choose_tile(11);
+            assert(!game.remaining && game.history_count == 1);
+            check_reference();
+            assert(c64os_key(ACTION_UNDO));
+            assert(game.remaining == 2 && !game.history_count);
+            assert(game.tiles[0].type != game.tiles[11].type);
+        }
+        check_reference();
+    }
+}
+
+static void check_tile_faces(void)
+{
+    fixed_deal();
+    for (unsigned i = 0; i < GAME_TILES; i++)
+        game.tiles[i].removed = true;
+    game.tiles[0].removed = false;
+    game.tiles[0].y = 40;
+    for (unsigned type = 0; type < GAME_FACES; type++) {
+        unsigned ink = 0;
+        for (unsigned other = 0; other < type; other++)
+            assert(memcmp(tile_faces[type], tile_faces[other], sizeof(tile_faces[type])));
+        for (unsigned row = 0; row < 14; row++) {
+            assert(!(tile_faces[type][row] & 0xc000));
+            ink |= tile_faces[type][row];
+        }
+        assert(ink);
+        game.tiles[0].type = type;
+        for (unsigned shift = 0; shift < 8; shift++) {
+            game.tiles[0].x = 40 + shift;
+            cursor = selected = hint_first = hint_second = GAME_NONE;
+            render_bitmap();
+            if (type >= GAME_EAST && type <= GAME_NORTH)
+                for (unsigned x = 4; x < 12; x++) {
+                    unsigned sx = game.tiles[0].x + x;
+                    unsigned sy = game.tiles[0].y + 3;
+                    assert((unsigned char)bitmap[pixel_offset(sx, sy)] & (0x80 >> (sx & 7)));
+                }
+            for (unsigned y = 0; y < 16; y++) {
+                unsigned expected_bits = 0;
+                if (y > 0 && y < 15)
+                    expected_bits = 0x7ffe ^ (tile_faces[type][y - 1] << 1);
+                for (unsigned x = 0; x < 16; x++) {
+                    unsigned sx = game.tiles[0].x + x, sy = game.tiles[0].y + y;
+                    bool actual = ((unsigned char)bitmap[pixel_offset(sx, sy)] &
+                                   (0x80 >> (sx & 7))) != 0;
+                    bool expected = (expected_bits & (0x8000u >> x)) != 0;
+                    if (actual != expected)
+                        printf("Face %u shift %u pixel %u,%u: got %u expected %u\n",
+                               type, shift, x, y, (unsigned)actual, (unsigned)expected);
+                    assert(actual == expected);
+                }
+            }
+            move_highlights(0, 0);
+            check_reference();
+            move_highlights(GAME_NONE, GAME_NONE);
+            check_reference();
+        }
+    }
+}
+
 int main(void)
 {
     unsigned char i;
@@ -297,6 +441,8 @@ int main(void)
     check_corner_removals();
     check_deselection();
     check_undo_and_hints();
+    check_bonus_matching();
+    check_tile_faces();
     check_random_deals();
     fixed_deal();
     cursor = selected = GAME_NONE;
@@ -307,7 +453,7 @@ int main(void)
     {
         unsigned char a = game_next(&game, GAME_NONE);
         unsigned char b = game_next(&game, a);
-        while (game.tiles[a].type == game.tiles[b].type)
+        while (game_match(game.tiles[a].type, game.tiles[b].type))
             b = game_next(&game, b);
         choose_tile(a);
         choose_tile(b);
@@ -376,6 +522,6 @@ int main(void)
     check_reference();
     game_restart(&game);
     assert(game.remaining == 144);
-    puts("PASS: solvable seeded deals, restart, rules, hints, 72 undos, and rendering");
+    puts("PASS: 42 faces, standard inventory/matching, solvable deals, hints, undo, rendering");
     return 0;
 }

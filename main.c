@@ -1,7 +1,8 @@
-/* Six-symbol Shanghai: solvable deals and native C64 OS input. */
+/* Shanghai: full Mahjong tileset, solvable deals and native C64 OS input. */
 #include <string.h>
 #include "c64os.h"
 #include "game.h"
+#include "tiles.h"
 
 #define ACTION_QUIT   0x21
 #define ACTION_BITMAP 0x42
@@ -37,16 +38,6 @@ static unsigned char hint_first = GAME_NONE, hint_second = GAME_NONE;
 static char clip_left, clip_right = 40, clip_top, clip_bottom = 200;
 static const char *notice;
 
-/* Original 8x8 symbols, centered inside 16x16 tile faces. */
-static const char symbols[6][8] = {
-    {0x00, 0x18, 0x3c, 0x3c, 0x3c, 0x18, 0x00, 0x00},
-    {0x66, 0x66, 0x00, 0x00, 0x00, 0x66, 0x66, 0x00},
-    {0x66, 0x66, 0x00, 0x18, 0x18, 0x00, 0x66, 0x66},
-    {0x24, 0x7e, 0x24, 0x24, 0x7e, 0x24, 0x24, 0x00},
-    {0x7e, 0x18, 0x7e, 0x5a, 0x7e, 0x18, 0x7e, 0x00},
-    {0x18, 0x7e, 0x42, 0x7e, 0x18, 0x3c, 0x5a, 0x00}
-};
-
 static unsigned pixel_offset(unsigned x, char y)
 {
     return (unsigned)(y >> 3) * 320 + (x >> 3) * 8 + (y & 7);
@@ -67,9 +58,7 @@ static void tile(unsigned x, char y, char type, bool highlight)
         else if (row == 0 || row == 15)
             bits = 0;
         else {
-            bits = 0x7ffe;
-            if (row >= 4 && row < 12)
-                bits ^= (unsigned)symbols[type][row - 4] << 4;
+            bits = 0x7ffe ^ (tile_faces[(unsigned char)type][row - 1] << 1);
             if (highlight)
                 bits ^= 0x7ffe;
         }
@@ -143,8 +132,8 @@ static void render_bitmap(void)
     clip_right = 40;
     clip_bottom = 200;
     memset(bitmap, 0, sizeof(bitmap));
-    bitmap_text(9, 1, p"SHANGHAI - SIX SYMBOLS");
-    bitmap_text(3, 2, p"B TEXT S SPLIT N RESTART D NEW Q QUIT");
+    bitmap_text(9, 1, p"SHANGHAI - MAHJONG");
+    bitmap_text(1, 2, p"B TEXT S SPLIT N RESTART D NEW Q QUIT");
     bitmap_text(3, 23, p"R NEXT SPACE PICK U UNDO H HINT");
     draw_status();
     draw_tiles();
@@ -263,9 +252,9 @@ static void choose_tile(unsigned char index)
     } else if (first == GAME_NONE) {
         move_highlights(index, index);
         notice = p"CHOOSE MATCHING TILE";
-    } else if (game.tiles[first].type != game.tiles[index].type) {
+    } else if (!game_match(game.tiles[first].type, game.tiles[index].type)) {
         move_highlights(index, first);
-        notice = p"SYMBOLS DO NOT MATCH";
+        notice = p"TILES DO NOT MATCH";
     } else if (game_remove(&game, first, index)) {
         move_highlights(GAME_NONE, GAME_NONE);
         redraw_tile_area(first);
@@ -363,8 +352,8 @@ void c64os_draw(void)
     }
 
     c64os_clear_text(C_LGREY, ' ');
-    c64os_put_text(2, 3, C_WHITE, p"SHANGHAI - SIX SYMBOLS");
-    c64os_put_text(4, 3, C_LGREY, p"320x200 hires / 16x16 tile faces");
+    c64os_put_text(2, 3, C_WHITE, p"SHANGHAI - MAHJONG");
+    c64os_put_text(4, 3, C_LGREY, p"144 tiles / 42 faces / 320x200 hires");
     if (!available) {
         c64os_put_text(7, 3, C_LRED, p"Could not load gfx.lib (3 pages).");
         c64os_put_text(9, 3, C_LGREY, p"Check the OS library and free RAM.");
@@ -377,6 +366,7 @@ void c64os_draw(void)
         c64os_put_text(16, 3, C_LGREY, p"U - undo last pair; H - hint");
         c64os_put_text(17, 3, C_MGREY, p"Click two matching free tiles.");
         c64os_put_text(18, 3, C_MGREY, p"Free: uncovered, left OR right open.");
+        c64os_put_text(19, 3, C_MGREY, p"Any flowers match; any seasons match.");
         c64os_put_text(20, 3, C_WHITE, notice);
     }
 }

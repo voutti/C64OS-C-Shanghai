@@ -32,8 +32,12 @@ void game_new(struct Game *game, unsigned short seed)
                 tile->y = top[z] + y * 18;
                 tile->z = z;
             }
-    for (index = 0; index < GAME_TILES / 2; index++)
-        types[index] = index % 6;
+    for (index = 0; index < GAME_FLOWERS; index++) {
+        types[index * 2] = index;
+        types[index * 2 + 1] = index;
+    }
+    for (index = 0; index < (GAME_FACES - GAME_FLOWERS) / 2; index++)
+        types[GAME_FLOWERS * 2 + index] = GAME_FLOWERS + index * 2;
     for (index = GAME_TILES / 2 - 1; index; index--) {
         unsigned char other = deal_random(&seed, index + 1);
         unsigned char type = types[index];
@@ -65,7 +69,9 @@ void game_new(struct Game *game, unsigned short seed)
             a = ends[pick];
             ends[pick] = ends[--count];
             b = ends[deal_random(&seed, count)];
-            game->tiles[a].type = game->tiles[b].type = types[index++];
+            game->tiles[a].type = types[index++];
+            game->tiles[b].type = game->tiles[a].type +
+                                 (game->tiles[a].type >= GAME_FLOWERS ? 1 : 0);
             y = (a - starts[z]) / widths[z];
             if (a == first[y])
                 first[y]++;
@@ -116,10 +122,22 @@ bool game_free(const struct Game *game, unsigned char index)
     return true;
 }
 
+static unsigned char match_type(unsigned char type)
+{
+    return type >= GAME_SEASONS ? GAME_FLOWERS + 1 :
+           type >= GAME_FLOWERS ? GAME_FLOWERS : type;
+}
+
+bool game_match(unsigned char first, unsigned char second)
+{
+    return first < GAME_FACES && second < GAME_FACES &&
+           match_type(first) == match_type(second);
+}
+
 bool game_remove(struct Game *game, unsigned char first, unsigned char second)
 {
     if (first == second || !game_free(game, first) || !game_free(game, second) ||
-        game->tiles[first].type != game->tiles[second].type)
+        !game_match(game->tiles[first].type, game->tiles[second].type))
         return false;
     game->history[game->history_count].first = first;
     game->history[game->history_count].second = second;
@@ -166,12 +184,12 @@ unsigned char game_next(const struct Game *game, unsigned char after)
 
 bool game_find_pair(const struct Game *game, unsigned char *first, unsigned char *second)
 {
-    unsigned char i, seen[6];
-    for (i = 0; i < 6; i++)
+    unsigned char i, seen[GAME_MATCH_TYPES];
+    for (i = 0; i < GAME_MATCH_TYPES; i++)
         seen[i] = GAME_NONE;
     for (i = 0; i < GAME_TILES; i++)
         if (game_free(game, i)) {
-            unsigned char type = game->tiles[i].type;
+            unsigned char type = match_type(game->tiles[i].type);
             if (seen[type] != GAME_NONE) {
                 *first = seen[type];
                 *second = i;

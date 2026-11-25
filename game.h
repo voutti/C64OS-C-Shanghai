@@ -5,6 +5,20 @@
 
 #define GAME_TILES 144
 #define GAME_NONE 255
+#define GAME_DOTS 0
+#define GAME_BAMBOO 9
+#define GAME_CHARACTERS 18
+#define GAME_EAST 27
+#define GAME_SOUTH 28
+#define GAME_WEST 29
+#define GAME_NORTH 30
+#define GAME_RED 31
+#define GAME_GREEN 32
+#define GAME_WHITE 33
+#define GAME_FLOWERS 34
+#define GAME_SEASONS 38
+#define GAME_FACES 42
+#define GAME_MATCH_TYPES 36
 
 struct GameTile {
     unsigned char x, y, z, type;
@@ -26,6 +40,7 @@ struct Game {
 void game_new(struct Game *game, unsigned short seed);
 void game_restart(struct Game *game);
 bool game_free(const struct Game *game, unsigned char index);
+bool game_match(unsigned char first, unsigned char second);
 bool game_remove(struct Game *game, unsigned char first, unsigned char second);
 bool game_undo(struct Game *game, unsigned char *first, unsigned char *second);
 bool game_find_pair(const struct Game *game, unsigned char *first, unsigned char *second);
