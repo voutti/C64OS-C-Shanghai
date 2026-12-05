@@ -3,6 +3,7 @@
 #include <assert.h>
 #ifdef OSCAR_NATIVE_ALL
 #include <stdlib.h>
+#pragma region(main, 0x0880, 0xc000, , , {code, data, bss, heap, stack})
 #pragma heapsize(0)
 #pragma stacksize(512)
 #undef assert
@@ -47,7 +48,8 @@ static void fixed_deal(void)
         27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 32, 32, 33, 33, 34, 36, 38, 40
     };
     unsigned char index = 0, pair = 0;
-    game_new(&game, 1);
+    layout = GAME_PYRAMID;
+    game_new(&game, 1, layout);
     for (unsigned z = 0; z < 4; z++)
         for (unsigned y = 0; y < heights[z]; y++) {
             for (unsigned x = 0; x < widths[z] / 2; x++) {
@@ -105,6 +107,129 @@ static void check_deselection(void)
     check_reference();
 }
 
+static bool bitmap_pixel(unsigned x, unsigned char y)
+{
+    return ((unsigned char)bitmap[pixel_offset(x, y)] & (0x80 >> (x & 7))) != 0;
+}
+
+static void check_tile_edges(void)
+{
+    for (unsigned shift = 0; shift < 8; shift++) {
+        unsigned x = 40 + shift;
+        fixed_deal();
+        for (unsigned i = 0; i < GAME_TILES; i++)
+            game.tiles[i].removed = true;
+        game.tiles[0] = (struct GameTile){x, 40, 0, GAME_DOTS, false};
+        game.tiles[1] = (struct GameTile){x + GAME_PITCH_X, 40, 0, GAME_DOTS, true};
+        game.tiles[12] = (struct GameTile){x, 40 + GAME_PITCH_Y, 0, GAME_DOTS, true};
+        cursor = selected = hint_first = hint_second = GAME_NONE;
+        notice = "CHOOSE MATCHING TILE";
+        render_bitmap();
+        assert(!bitmap_pixel(x + 20, 41));
+        assert(bitmap_pixel(x + 20, 43));
+        assert(!bitmap_pixel(x + 21, 41));
+        assert(!bitmap_pixel(x + 1, 58));
+        assert(bitmap_pixel(x + 3, 58));
+        assert(!bitmap_pixel(x + 1, 59));
+        assert(game_hit(&game, x + 20, 41) == 0);
+        assert(!bitmap_pixel(x + 22, 41));
+        assert(game_hit(&game, x + 22, 41) == GAME_NONE);
+
+        game.tiles[1].removed = false;
+        render_bitmap();
+        assert(bitmap_pixel(x + 18, 41));
+        assert(!bitmap_pixel(x + 19, 41));
+        assert(bitmap_pixel(x + 20, 41));
+        assert(bitmap_pixel(x + 21, 41));
+        assert(bitmap_pixel(x + 20, 42));
+        assert(game_hit(&game, x + 19, 41) == 1);
+        assert(!bitmap_pixel(x + 1, 58));
+        game.tiles[12].removed = false;
+        game.remaining = 3;
+        render_bitmap();
+        assert(bitmap_pixel(x + 1, 56));
+        assert(!bitmap_pixel(x + 1, 57));
+        assert(bitmap_pixel(x + 1, 58));
+        assert(bitmap_pixel(x + 1, 59));
+        assert(bitmap_pixel(x + 2, 58));
+        assert(game_hit(&game, x + 1, 57) == 12);
+        choose_tile(1);
+        choose_tile(12);
+        assert(game.remaining == 1 && game.history_count == 1);
+        assert(!bitmap_pixel(x + 20, 41));
+        assert(!bitmap_pixel(x + 1, 58));
+        assert(bitmap_pixel(x + 20, 43));
+        assert(bitmap_pixel(x + 3, 58));
+        assert(!bitmap_pixel(x + 21, 41));
+        assert(bitmap_pixel(x + 20, 42));
+        assert(!bitmap_pixel(x + 1, 59));
+        assert(bitmap_pixel(x + 2, 58));
+        for (unsigned y = 1; y <= 18; y++) {
+            assert(bitmap_pixel(x + 20, 40 + y) == (y > 1));
+            assert(!bitmap_pixel(x + 21, 40 + y));
+            assert(!bitmap_pixel(x + 19, 40 + y) || y == 18);
+        }
+        for (unsigned col = 1; col <= 20; col++) {
+            assert(bitmap_pixel(x + col, 58) == (col > 1));
+            assert(!bitmap_pixel(x + col, 59));
+            assert(!bitmap_pixel(x + col, 57) || col == 20);
+        }
+        check_reference();
+        assert(c64os_key(ACTION_UNDO));
+        assert(game.remaining == 3 && !game.history_count);
+        assert(bitmap_pixel(x + 21, 41));
+        assert(bitmap_pixel(x + 20, 42));
+        assert(bitmap_pixel(x + 1, 59));
+        assert(bitmap_pixel(x + 2, 58));
+        check_reference();
+
+        game.tiles[13] = (struct GameTile){x + GAME_PITCH_X, 40 + GAME_PITCH_Y, 0,
+                                         GAME_DOTS, false};
+        render_bitmap();
+        for (unsigned y = 16; y <= 18; y++)
+            for (unsigned col = 18; col <= 20; col++)
+                assert(bitmap_pixel(x + col, 40 + y) == (col != 19 && y != 17));
+        move_highlights(0, 0);
+        check_reference();
+        move_highlights(GAME_NONE, GAME_NONE);
+        check_reference();
+        game.tiles[13].removed = true;
+        game.tiles[1].removed = game.tiles[12].removed = true;
+        game.tiles[143] = (struct GameTile){x - GAME_FACE_WIDTH, 40, 1, GAME_DOTS, false};
+        render_bitmap();
+        assert(game_hit(&game, x, 41) == 143);
+        move_highlights(0, 0);
+        check_reference();
+        move_highlights(GAME_NONE, GAME_NONE);
+        check_reference();
+    }
+}
+
+static void check_exposed_corners(void)
+{
+    for (unsigned shift = 0; shift < 8; shift++)
+        for (unsigned neighbors = 0; neighbors < 16; neighbors++) {
+            unsigned x = 64 + shift;
+            for (unsigned i = 0; i < GAME_TILES; i++)
+                game.tiles[i].removed = true;
+            game.tiles[0] = (struct GameTile){x, 47, 0, GAME_DOTS, !(neighbors & 4)};
+            game.tiles[1] = (struct GameTile){x - 19, 64, 0, GAME_DOTS, !(neighbors & 1)};
+            game.tiles[2] = (struct GameTile){x, 64, 0, GAME_DOTS, false};
+            game.tiles[3] = (struct GameTile){x + 19, 64, 0, GAME_DOTS, !(neighbors & 2)};
+            game.tiles[4] = (struct GameTile){x, 81, 0, GAME_DOTS, !(neighbors & 8)};
+            cursor = selected = hint_first = hint_second = GAME_NONE;
+            render_bitmap();
+            assert(bitmap_pixel(x + 1, 65) == ((neighbors & 5) != 0));
+            assert(bitmap_pixel(x + 18, 65) == ((neighbors & 6) != 0));
+            assert(bitmap_pixel(x + 1, 80) == ((neighbors & 9) != 0));
+            assert(bitmap_pixel(x + 18, 80) == ((neighbors & 10) != 0));
+            move_highlights(2, 2);
+            check_reference();
+            move_highlights(GAME_NONE, GAME_NONE);
+            check_reference();
+        }
+}
+
 static void check_rules(void)
 {
     unsigned char i;
@@ -112,8 +237,8 @@ static void check_rules(void)
     for (i = 0; i < GAME_TILES; i++)
         game.tiles[i].removed = true;
     game.tiles[0] = (struct GameTile){32, 38, 0, 0, false};
-    game.tiles[1] = (struct GameTile){50, 38, 0, 0, false};
-    game.tiles[2] = (struct GameTile){68, 38, 0, 1, false};
+    game.tiles[1] = (struct GameTile){32 + GAME_PITCH_X, 38, 0, 0, false};
+    game.tiles[2] = (struct GameTile){32 + 2 * GAME_PITCH_X, 38, 0, 1, false};
     assert(game_free(&game, 0));
     assert(!game_free(&game, 1));
     assert(game_free(&game, 2));
@@ -128,6 +253,14 @@ static void check_rules(void)
     assert(game_hit(&game, 319, 199) == GAME_NONE);
     game.tiles[143].removed = true;
     assert(game_free(&game, 0));
+    game.tiles[143] = (struct GameTile){51, 55, 3, 0, false};
+    assert(!game_free(&game, 0));
+    game.tiles[143].x = 52;
+    assert(game_free(&game, 0));
+    game.tiles[143].x = 51;
+    game.tiles[143].y = 56;
+    assert(game_free(&game, 0));
+    game.tiles[143].removed = true;
     game.tiles[2].removed = true;
     assert(game_free(&game, 1));
     assert(game_remove(&game, 0, 1));
@@ -279,7 +412,7 @@ static void check_random_deals(void)
     for (unsigned s = 0; s < sizeof(seeds) / sizeof(seeds[0]); s++) {
         unsigned char counts[GAME_FACES] = {0};
         bool changed = false;
-        game_new(&game, seeds[s]);
+        game_new(&game, seeds[s], GAME_PYRAMID);
         assert(game.remaining == GAME_TILES && !game.history_count);
         memcpy(initial, game.tiles, sizeof(initial));
         for (unsigned i = 0; i < GAME_TILES; i++) {
@@ -287,6 +420,8 @@ static void check_random_deals(void)
                 printf("Seed %u tile %u: face %u removed %u\n", (unsigned)seeds[s], i,
                        (unsigned)game.tiles[i].type, (unsigned)game.tiles[i].removed);
             assert(game.tiles[i].type < GAME_FACES && !game.tiles[i].removed);
+            assert(game.tiles[i].y >= 48);
+            assert((unsigned)game.tiles[i].y + GAME_DRAW_HEIGHT <= 192);
             counts[game.tiles[i].type]++;
             changed |= previous[i] != game.tiles[i].type;
             previous[i] = game.tiles[i].type;
@@ -294,7 +429,7 @@ static void check_random_deals(void)
         assert(changed);
         for (unsigned i = 0; i < GAME_FACES; i++)
             assert(counts[i] == (i < 34 ? 4 : 1));
-        game_new(&game, seeds[s]);
+        game_new(&game, seeds[s], GAME_PYRAMID);
         assert(!memcmp(initial, game.tiles, sizeof(initial)));
         for (int z = 3; z >= 0; z--)
             solve_layer(z);
@@ -380,6 +515,145 @@ static void check_bonus_matching(void)
     }
 }
 
+static void check_staggered_sides(void)
+{
+    for (unsigned i = 0; i < GAME_TILES; i++)
+        game.tiles[i].removed = true;
+    game.tiles[0] = (struct GameTile){35, 99, 0, GAME_DOTS, false};
+    game.tiles[1] = (struct GameTile){54, 99, 0, GAME_DOTS, false};
+    game.tiles[2] = (struct GameTile){16, 107, 0, GAME_DOTS, false};
+    game.tiles[3] = (struct GameTile){35, 117, 0, GAME_DOTS, false};
+    game.tiles[4] = (struct GameTile){54, 117, 0, GAME_DOTS, false};
+    assert(!game_free(&game, 0) && !game_free(&game, 3));
+    cursor = selected = hint_first = hint_second = GAME_NONE;
+    render_bitmap();
+    assert(bitmap_pixel(36, 115));
+    assert(bitmap_pixel(36, 118));
+    game.tiles[2].removed = true;
+    redraw_tile_area(2);
+    check_reference();
+    assert(game_free(&game, 0) && game_free(&game, 3));
+    assert(!bitmap_pixel(36, 115) && !bitmap_pixel(36, 118));
+}
+
+static void turtle_take(unsigned char a, unsigned char b, bool draw)
+{
+    assert(game_free(&game, a) && game_free(&game, b));
+    assert(game_match(game.tiles[a].type, game.tiles[b].type));
+    if (draw) {
+        choose_tile(a);
+        check_reference();
+        choose_tile(b);
+        check_reference();
+    } else
+        assert(game_remove(&game, a, b));
+}
+
+static void check_turtle(void)
+{
+    static struct GameTile initial[GAME_TILES];
+    static struct GamePair solution[GAME_TILES / 2];
+    static const unsigned short seeds[] = {0, 1, 2, 255, 256, 32768, 65535};
+    static const unsigned char expected_layers[] = {87, 36, 16, 4, 1};
+    unsigned char a, b;
+    bool handled;
+    assert(c64os_key(ACTION_TURTLE));
+    assert(layout == GAME_TURTLE);
+    assert(c64os_msgcmd(MC_MENQ, ACTION_TURTLE, &handled) == MNU_SEL && handled);
+    assert(c64os_msgcmd(MC_MENQ, ACTION_PYRAMID, &handled) == MNU_ENABLED);
+    for (unsigned s = 0; s < sizeof(seeds) / sizeof(seeds[0]); s++) {
+        unsigned char counts[GAME_FACES] = {0}, layers[5] = {0};
+        bool draw = s == 0;
+        game_new(&game, seeds[s], GAME_TURTLE);
+        memcpy(initial, game.tiles, sizeof(initial));
+        for (unsigned i = 0; i < GAME_TILES; i++) {
+            const struct GameTile *t = &game.tiles[i];
+            assert(t->type < GAME_FACES && t->z < 5);
+            assert(t->x >= 16 && t->x + GAME_DRAW_WIDTH <= 304);
+            assert(t->y >= 48 && t->y + GAME_DRAW_HEIGHT <= 192);
+            counts[t->type]++;
+            layers[t->z]++;
+        }
+        assert(!memcmp(layers, expected_layers, sizeof(layers)));
+        for (unsigned i = 0; i < GAME_FACES; i++)
+            assert(counts[i] == (i < 34 ? 4 : 1));
+        {
+            unsigned mirrored = 0;
+            for (unsigned i = 0; i < GAME_TILES; i++) {
+                unsigned left = game.tiles[i].x, right = left;
+                for (unsigned j = 0; j < GAME_TILES; j++)
+                    if (game.tiles[j].z == game.tiles[i].z &&
+                        game.tiles[j].y == game.tiles[i].y) {
+                        if (game.tiles[j].x < left)
+                            left = game.tiles[j].x;
+                        if (game.tiles[j].x > right)
+                            right = game.tiles[j].x;
+                    }
+                for (unsigned j = i + 1; j < GAME_TILES; j++)
+                    if (game.tiles[j].z == game.tiles[i].z &&
+                        game.tiles[j].y == game.tiles[i].y &&
+                        game.tiles[i].x + game.tiles[j].x == left + right &&
+                        game_match(game.tiles[i].type, game.tiles[j].type))
+                        mirrored++;
+            }
+            assert(mirrored < 36);
+        }
+        game_new(&game, seeds[s], GAME_TURTLE);
+        assert(!memcmp(initial, game.tiles, sizeof(initial)));
+        cursor = selected = hint_first = hint_second = GAME_NONE;
+        notice = "CHOOSE MATCHING TILE";
+        render_bitmap();
+        assert(game_free(&game, 143) && game_free(&game, 42));
+        assert(!game_free(&game, 139) && !game_free(&game, 140));
+        assert(!game_free(&game, 141) && !game_free(&game, 142));
+        assert(game.tiles[7].y + GAME_FACE_HEIGHT - game.tiles[91].y >= 8);
+        assert(!game_free(&game, 7));
+        assert(game_hit(&game, 290, 115) == 44);
+        turtle_take(143, 42, false);
+        for (int z = 3; z >= 0; z--) {
+            if (z == 0) {
+                turtle_take(44, 0, false);
+                turtle_take(43, 11, false);
+            }
+            solve_layer(z);
+        }
+        assert(!game.remaining && game.history_count == 72);
+        if (draw) {
+            memcpy(solution, game.history, sizeof(solution));
+            game_restart(&game);
+            render_bitmap();
+            for (unsigned i = 0; i < GAME_TILES / 2; i++)
+                turtle_take(solution[i].first, solution[i].second, true);
+        }
+        while (game.history_count) {
+            if (draw) {
+                assert(c64os_key(ACTION_UNDO));
+                check_reference();
+            } else
+                assert(game_undo(&game, &a, &b));
+        }
+        assert(game.remaining == 144);
+        assert(!memcmp(initial, game.tiles, sizeof(initial)));
+    }
+    assert(c64os_key(ACTION_NEW));
+    memcpy(initial, game.tiles, sizeof(initial));
+    assert(c64os_key(ACTION_HINT));
+    turtle_take(hint_first, hint_second, true);
+    assert(c64os_key(ACTION_RESTART));
+    assert(layout == GAME_TURTLE && !game.history_count && game.remaining == 144);
+    assert(!memcmp(initial, game.tiles, sizeof(initial)));
+    check_reference();
+    assert(c64os_msgcmd(MC_MNU, ACTION_PYRAMID, &handled) == 0 && handled);
+    assert(layout == GAME_PYRAMID && game.remaining == 144 && !game.history_count);
+    assert(c64os_msgcmd(MC_MENQ, ACTION_PYRAMID, &handled) == MNU_SEL);
+    assert(game.tiles[0].x == 44 && game.tiles[143].z == 3);
+    check_reference();
+    assert(c64os_key(ACTION_NEW));
+    assert(layout == GAME_PYRAMID && game.tiles[143].z == 3);
+    c64os_init();
+    assert(layout == GAME_TURTLE && game.tiles[143].z == 4);
+}
+
 static void check_tile_faces(void)
 {
     fixed_deal();
@@ -388,12 +662,13 @@ static void check_tile_faces(void)
     game.tiles[0].removed = false;
     game.tiles[0].y = 40;
     for (unsigned type = 0; type < GAME_FACES; type++) {
-        unsigned ink = 0;
+        unsigned char ink = 0;
         for (unsigned other = 0; other < type; other++)
             assert(memcmp(tile_faces[type], tile_faces[other], sizeof(tile_faces[type])));
-        for (unsigned row = 0; row < 14; row++) {
-            assert(!(tile_faces[type][row] & 0xc000));
-            ink |= tile_faces[type][row];
+        for (unsigned row = 0; row < GAME_FACE_HEIGHT - 2; row++) {
+            assert(!(tile_faces[type][row][2] & 0x3f));
+            for (unsigned byte = 0; byte < 3; byte++)
+                ink |= tile_faces[type][row][byte];
         }
         assert(ink);
         game.tiles[0].type = type;
@@ -402,30 +677,63 @@ static void check_tile_faces(void)
             cursor = selected = hint_first = hint_second = GAME_NONE;
             render_bitmap();
             if (type >= GAME_EAST && type <= GAME_NORTH)
-                for (unsigned x = 4; x < 12; x++) {
+                for (unsigned x = 4; x < 15; x++) {
                     unsigned sx = game.tiles[0].x + x;
                     unsigned sy = game.tiles[0].y + 3;
                     assert((unsigned char)bitmap[pixel_offset(sx, sy)] & (0x80 >> (sx & 7)));
                 }
-            for (unsigned y = 0; y < 16; y++) {
-                unsigned expected_bits = 0;
-                if (y > 0 && y < 15)
-                    expected_bits = 0x7ffe ^ (tile_faces[type][y - 1] << 1);
-                for (unsigned x = 0; x < 16; x++) {
+            if (type >= GAME_FLOWERS)
+                for (unsigned y = 2; y <= 6; y++)
+                    assert(bitmap_pixel(game.tiles[0].x + 1, game.tiles[0].y + y));
+            if (type == GAME_BAMBOO + 2 || type == GAME_BAMBOO + 4)
+                for (unsigned x = 2; x < GAME_FACE_WIDTH - 2; x++)
+                    assert(bitmap_pixel(game.tiles[0].x + x,
+                                        game.tiles[0].y + GAME_FACE_HEIGHT - 2));
+            for (unsigned y = 0; y < GAME_DRAW_HEIGHT; y++) {
+                unsigned long expected_bits = 0;
+                if (y > 0 && y < GAME_FACE_HEIGHT - 1) {
+                    expected_bits = (unsigned long)tile_faces[type][y - 1][0] << 16;
+                    expected_bits |= (unsigned long)tile_faces[type][y - 1][1] << 8;
+                    expected_bits |= tile_faces[type][y - 1][2];
+                    expected_bits = 0x7fffe0UL ^ (expected_bits >> 1);
+                }
+                if (y == 1 || y == GAME_FACE_HEIGHT - 2)
+                    expected_bits &= ~0x400020UL;
+                if (y > 1 && y < GAME_FACE_HEIGHT)
+                    expected_bits |= 0x08;
+                if (y == GAME_FACE_HEIGHT)
+                    expected_bits = 0x3ffff8UL;
+                for (unsigned x = 0; x < GAME_DRAW_WIDTH; x++) {
                     unsigned sx = game.tiles[0].x + x, sy = game.tiles[0].y + y;
                     bool actual = ((unsigned char)bitmap[pixel_offset(sx, sy)] &
                                    (0x80 >> (sx & 7))) != 0;
-                    bool expected = (expected_bits & (0x8000u >> x)) != 0;
+                    bool expected = (expected_bits & (0x800000UL >> x)) != 0;
                     if (actual != expected)
                         printf("Face %u shift %u pixel %u,%u: got %u expected %u\n",
                                type, shift, x, y, (unsigned)actual, (unsigned)expected);
                     assert(actual == expected);
+                    if (type == GAME_WHITE && x < GAME_FACE_WIDTH && y < GAME_FACE_HEIGHT) {
+                        assert(actual == bitmap_pixel(game.tiles[0].x + GAME_FACE_WIDTH - 1 - x, sy));
+                        assert(actual == bitmap_pixel(sx, game.tiles[0].y + GAME_FACE_HEIGHT - 1 - y));
+                    }
                 }
             }
             move_highlights(0, 0);
             check_reference();
             move_highlights(GAME_NONE, GAME_NONE);
             check_reference();
+            if (shift == 7) {
+                clip_left = 7;
+                clip_right = 8;
+                clip_top = 40;
+                clip_bottom = 48;
+                memset(bitmap + 5 * 320 + 7 * 8, 0, 8);
+                draw_tiles();
+                clip_left = clip_top = 0;
+                clip_right = 40;
+                clip_bottom = 200;
+                check_reference();
+            }
         }
     }
 }
@@ -440,10 +748,14 @@ int main(void)
         font[i] = i * 31;
     check_corner_removals();
     check_deselection();
+    check_tile_edges();
+    check_exposed_corners();
     check_undo_and_hints();
     check_bonus_matching();
     check_tile_faces();
     check_random_deals();
+    check_staggered_sides();
+    check_turtle();
     fixed_deal();
     cursor = selected = GAME_NONE;
     notice = "CHOOSE MATCHING TILE";
@@ -522,6 +834,6 @@ int main(void)
     check_reference();
     game_restart(&game);
     assert(game.remaining == 144);
-    puts("PASS: 42 faces, standard inventory/matching, solvable deals, hints, undo, rendering");
+    puts("PASS: Turtle/Pyramid, 42 faces, solvable deals, hints, undo, rendering");
     return 0;
 }

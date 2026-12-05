@@ -4,6 +4,12 @@
 #include <stdbool.h>
 
 #define GAME_TILES 144
+#define GAME_FACE_WIDTH 20
+#define GAME_FACE_HEIGHT 18
+#define GAME_PITCH_X (GAME_FACE_WIDTH - 1)
+#define GAME_PITCH_Y (GAME_FACE_HEIGHT - 1)
+#define GAME_DRAW_WIDTH (GAME_FACE_WIDTH + 2)
+#define GAME_DRAW_HEIGHT (GAME_FACE_HEIGHT + 2)
 #define GAME_NONE 255
 #define GAME_DOTS 0
 #define GAME_BAMBOO 9
@@ -19,9 +25,12 @@
 #define GAME_SEASONS 38
 #define GAME_FACES 42
 #define GAME_MATCH_TYPES 36
+#define GAME_TURTLE 0
+#define GAME_PYRAMID 1
 
 struct GameTile {
-    unsigned char x, y, z, type;
+    unsigned short x;
+    unsigned char y, z, type;
     bool removed;
 };
 
@@ -37,9 +46,11 @@ struct Game {
     unsigned char history_count;
 };
 
-void game_new(struct Game *game, unsigned short seed);
+void game_new(struct Game *game, unsigned short seed, unsigned char layout);
 void game_restart(struct Game *game);
 bool game_free(const struct Game *game, unsigned char index);
+/* Requires a valid index; removed tiles retain their sorted coordinates. */
+unsigned char game_neighbor_start(const struct Game *game, unsigned char index);
 bool game_match(unsigned char first, unsigned char second);
 bool game_remove(struct Game *game, unsigned char first, unsigned char second);
 bool game_undo(struct Game *game, unsigned char *first, unsigned char *second);

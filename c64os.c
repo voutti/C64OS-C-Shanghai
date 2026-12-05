@@ -50,10 +50,10 @@
 #pragma region(zeropage, 0x32, 0x3f, , , {zeropage})
 #pragma region(appvec, 0x0900, 0x090a, , , {appvec})
 #pragma region(startup, 0x090a, 0x0960, , , {startup})
-#pragma region(main, 0x0960, 0x5c00, , , {code, data, bss, stack})
+#pragma region(main, 0x0960, 0x6800, , , {code, data, bss, stack})
 /* One initialized byte above the stack: the emitted image then covers
  * code, data, bss and stack, so C64 OS allocates all their pages. */
-#pragma region(tail, 0x5c00, 0x5c01, , , {tail})
+#pragma region(tail, 0x6800, 0x6801, , , {tail})
 #pragma stacksize(512)
 #pragma heapsize(0)
 

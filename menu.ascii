@@ -1,4 +1,4 @@
-Shanghai;i
+Shanghai;k
 Fullscreen bitmap:0bb
 Split screen:0ss
 Next selection:0rr
@@ -7,4 +7,6 @@ Restart deal:0nn
 New deal:0dd
 Undo pair:0uu
 Hint:0hh
+Turtle layout:0tt
+Pyramid layout:0yy
 Go Home:6h!

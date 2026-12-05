@@ -15,23 +15,128 @@ void game_restart(struct Game *game)
     game->history_count = 0;
 }
 
-void game_new(struct Game *game, unsigned short seed)
+static void pyramid_tiles(struct Game *game)
 {
     static const unsigned char widths[] = {12, 8, 4, 2};
     static const unsigned char heights[] = {8, 4, 3, 2};
-    static const unsigned char left[] = {32, 74, 116, 138};
-    static const unsigned char top[] = {38, 70, 76, 80};
-    static const unsigned char starts[] = {0, 96, 128, 140};
-    unsigned char types[GAME_TILES / 2], first[8], last[8], ends[16];
+    static const unsigned char left[] = {44, 88, 132, 155};
+    static const unsigned char top[] = {48, 78, 84, 87};
     unsigned char z, x, y, index = 0;
     for (z = 0; z < 4; z++)
         for (y = 0; y < heights[z]; y++)
             for (x = 0; x < widths[z]; x++) {
                 struct GameTile *tile = &game->tiles[index++];
-                tile->x = left[z] + x * 18;
-                tile->y = top[z] + y * 18;
+                tile->x = left[z] + x * GAME_PITCH_X;
+                tile->y = top[z] + y * GAME_PITCH_Y;
                 tile->z = z;
             }
+}
+
+static void turtle_tiles(struct Game *game)
+{
+    static const unsigned char widths[] = {12, 8, 10, 12, 12, 10, 8, 12};
+    unsigned char row, col, z, index = 0;
+    for (row = 0; row < 8; row++) {
+        unsigned left = 35 + ((12 - widths[row]) / 2) * GAME_PITCH_X;
+        if (row == 4) {
+            game->tiles[index++] = (struct GameTile){16, 107, 0, 0, false};
+            game->tiles[index++] = (struct GameTile){263, 107, 0, 0, false};
+            game->tiles[index++] = (struct GameTile){282, 107, 0, 0, false};
+        }
+        for (col = 0; col < widths[row]; col++)
+            game->tiles[index++] = (struct GameTile){
+                left + col * GAME_PITCH_X, 48 + row * GAME_PITCH_Y, 0, 0, false};
+    }
+    for (z = 1; z <= 3; z++) {
+        unsigned char width = 8 - z * 2;
+        for (row = 0; row < width; row++)
+            for (col = 0; col < width; col++)
+                game->tiles[index++] = (struct GameTile){
+                    73 + z * (GAME_PITCH_X + 3) + col * GAME_PITCH_X,
+                    48 + z * (GAME_PITCH_Y - 7) + row * GAME_PITCH_Y, z, 0, false};
+    }
+    game->tiles[index] = (struct GameTile){151, 84, 4, 0, false};
+}
+
+static void deal_pair(struct Game *game, unsigned char first, unsigned char second,
+                      unsigned char type)
+{
+    game->tiles[first].type = type;
+    game->tiles[second].type = type + (type >= GAME_FLOWERS ? 1 : 0);
+}
+
+static unsigned char deal_rows(struct Game *game, const unsigned char *types,
+                                unsigned char *first, unsigned char *last,
+                                unsigned char rows, unsigned short *seed)
+{
+    unsigned char ends[16], row, tiles = 0, pair = 0;
+    for (row = 0; row < rows; row++)
+        tiles += last[row] - first[row] + 1;
+    while (pair < tiles / 2) {
+        unsigned char count = 0, pick, a, b;
+        for (row = 0; row < rows; row++)
+            if (first[row] <= last[row]) {
+                ends[count++] = first[row];
+                if (first[row] != last[row])
+                    ends[count++] = last[row];
+            }
+        pick = deal_random(seed, count);
+        a = ends[pick];
+        ends[pick] = ends[--count];
+        b = ends[deal_random(seed, count)];
+        deal_pair(game, a, b, types[pair++]);
+        for (row = 0; row < rows; row++) {
+            if (a == first[row])
+                first[row]++;
+            else if (a == last[row])
+                last[row]--;
+            if (b == first[row])
+                first[row]++;
+            else if (b == last[row])
+                last[row]--;
+        }
+    }
+    return pair;
+}
+
+static void turtle_deal(struct Game *game, const unsigned char *types, unsigned short *seed)
+{
+    static const unsigned char first[] = {139, 141, 123, 127, 131, 135,
+                                          87, 93, 99, 105, 111, 117,
+                                          1, 12, 20, 30, 45, 57, 67, 75};
+    static const unsigned char last[] = {140, 142, 126, 130, 134, 138,
+                                         92, 98, 104, 110, 116, 122,
+                                         10, 19, 29, 41, 56, 66, 74, 86};
+    static const unsigned char starts[] = {0, 2, 6, 12};
+    static const unsigned char rows[] = {2, 4, 6, 8};
+    unsigned char a[8], b[8], layer, row, pair = 0;
+    /* Pair the single cap with the left ear before peeling the even layers.
+     * The right ears are cleared outside-in before peeling the base rows. */
+    deal_pair(game, 143, 42, types[pair++]);
+    for (layer = 0; layer < 4; layer++) {
+        if (layer == 3) {
+            deal_pair(game, 44, 0, types[pair++]);
+            deal_pair(game, 43, 11, types[pair++]);
+        }
+        for (row = 0; row < rows[layer]; row++) {
+            a[row] = first[starts[layer] + row];
+            b[row] = last[starts[layer] + row];
+        }
+        pair += deal_rows(game, types + pair, a, b, rows[layer], seed);
+    }
+}
+
+void game_new(struct Game *game, unsigned short seed, unsigned char layout)
+{
+    static const unsigned char widths[] = {12, 8, 4, 2};
+    static const unsigned char heights[] = {8, 4, 3, 2};
+    static const unsigned char starts[] = {0, 96, 128, 140};
+    unsigned char types[GAME_TILES / 2], first[8], last[8];
+    unsigned char index, z, y;
+    if (layout == GAME_TURTLE)
+        turtle_tiles(game);
+    else
+        pyramid_tiles(game);
     for (index = 0; index < GAME_FLOWERS; index++) {
         types[index * 2] = index;
         types[index * 2 + 1] = index;
@@ -44,47 +149,38 @@ void game_new(struct Game *game, unsigned short seed)
         types[index] = types[other];
         types[other] = type;
     }
+    if (layout == GAME_TURTLE) {
+        turtle_deal(game, types, &seed);
+        game_restart(game);
+        return;
+    }
 
     /* Pair free row ends on the highest remaining layer, then work down.
      * Each layer has even size, so there are always at least two free ends. */
     index = 0;
     z = 4;
     while (z) {
-        unsigned char pairs;
         z--;
         for (y = 0; y < heights[z]; y++) {
             first[y] = starts[z] + y * widths[z];
             last[y] = first[y] + widths[z] - 1;
         }
-        pairs = widths[z] * heights[z] / 2;
-        while (pairs--) {
-            unsigned char count = 0, pick, a, b;
-            for (y = 0; y < heights[z]; y++)
-                if (first[y] <= last[y]) {
-                    ends[count++] = first[y];
-                    if (first[y] != last[y])
-                        ends[count++] = last[y];
-                }
-            pick = deal_random(&seed, count);
-            a = ends[pick];
-            ends[pick] = ends[--count];
-            b = ends[deal_random(&seed, count)];
-            game->tiles[a].type = types[index++];
-            game->tiles[b].type = game->tiles[a].type +
-                                 (game->tiles[a].type >= GAME_FLOWERS ? 1 : 0);
-            y = (a - starts[z]) / widths[z];
-            if (a == first[y])
-                first[y]++;
-            else
-                last[y]--;
-            y = (b - starts[z]) / widths[z];
-            if (b == first[y])
-                first[y]++;
-            else
-                last[y]--;
-        }
+        index += deal_rows(game, types + index, first, last, heights[z], &seed);
     }
     game_restart(game);
+}
+
+unsigned char game_neighbor_start(const struct Game *game, unsigned char index)
+{
+    const struct GameTile *tile = &game->tiles[index];
+    unsigned char first = index;
+    while (first) {
+        const struct GameTile *other = &game->tiles[first - 1];
+        if (other->z != tile->z || other->y + GAME_PITCH_Y < tile->y)
+            break;
+        first--;
+    }
+    return first;
 }
 
 bool game_free(const struct Game *game, unsigned char index)
@@ -95,28 +191,44 @@ bool game_free(const struct Game *game, unsigned char index)
     if (index >= GAME_TILES || game->tiles[index].removed)
         return false;
     tile = &game->tiles[index];
-    if (index > 0) {
+    if (index) {
         const struct GameTile *other = &game->tiles[index - 1];
         left = !other->removed && other->z == tile->z && other->y == tile->y &&
-               (unsigned)other->x + 18 == tile->x;
+               other->x + GAME_PITCH_X == tile->x;
     }
     if (index + 1 < GAME_TILES) {
         const struct GameTile *other = &game->tiles[index + 1];
         right = !other->removed && other->z == tile->z && other->y == tile->y &&
-                other->x == (unsigned)tile->x + 18;
+                tile->x + GAME_PITCH_X == other->x;
     }
     if (left && right)
         return false;
+    for (i = game_neighbor_start(game, index); i < GAME_TILES; i++) {
+        const struct GameTile *other = &game->tiles[i];
+        if (other->z != tile->z || other->y > tile->y + GAME_PITCH_Y)
+            break;
+        if (other->removed ||
+            other->y + GAME_PITCH_Y <= tile->y ||
+            tile->y + GAME_PITCH_Y <= other->y)
+            continue;
+        if (other->x + GAME_PITCH_X == tile->x)
+            left = true;
+        if (tile->x + GAME_PITCH_X == other->x)
+            right = true;
+        if (left && right)
+            return false;
+    }
     i = GAME_TILES;
     while (i) {
         const struct GameTile *other = &game->tiles[--i];
         if (other->z <= tile->z)
             break;
         if (other->removed ||
-            (unsigned)other->y + 16 <= tile->y || other->y >= (unsigned)tile->y + 16)
+            (unsigned)other->y + GAME_FACE_HEIGHT <= tile->y ||
+            other->y >= (unsigned)tile->y + GAME_FACE_HEIGHT)
             continue;
-        if (other->x < (unsigned)tile->x + 16 &&
-            (unsigned)other->x + 16 > tile->x)
+        if (other->x < (unsigned)tile->x + GAME_FACE_WIDTH &&
+            (unsigned)other->x + GAME_FACE_WIDTH > tile->x)
             return false;
     }
     return true;
@@ -164,8 +276,8 @@ unsigned char game_hit(const struct Game *game, unsigned x, unsigned char y)
     unsigned char i = GAME_TILES;
     while (i) {
         const struct GameTile *tile = &game->tiles[--i];
-        if (!tile->removed && x >= tile->x && x < (unsigned)tile->x + 16 &&
-            y >= tile->y && y < (unsigned)tile->y + 18)
+        if (!tile->removed && x >= tile->x && x < (unsigned)tile->x + GAME_DRAW_WIDTH &&
+            y >= tile->y && y < (unsigned)tile->y + GAME_DRAW_HEIGHT)
             return i;
     }
     return GAME_NONE;

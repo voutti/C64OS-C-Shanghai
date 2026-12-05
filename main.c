@@ -13,6 +13,8 @@
 #define ACTION_NEW    0x44
 #define ACTION_UNDO   0x55
 #define ACTION_HINT   0x48
+#define ACTION_TURTLE 0x54
+#define ACTION_PYRAMID 0x59
 
 static struct C64OSLayer layer = {
     (void *)c64os_draw_thunk,
@@ -32,6 +34,7 @@ static bool available;
 static bool prepared;
 static struct Game game;
 static unsigned short deal_seed = 1;
+static unsigned char layout = GAME_TURTLE;
 static unsigned char selected = GAME_NONE;
 static unsigned char cursor = GAME_NONE;
 static unsigned char hint_first = GAME_NONE, hint_second = GAME_NONE;
@@ -43,45 +46,104 @@ static unsigned pixel_offset(unsigned x, char y)
     return (unsigned)(y >> 3) * 320 + (x >> 3) * 8 + (y & 7);
 }
 
-static void tile(unsigned x, char y, char type, bool highlight)
+static void blit_row(unsigned offset, char col, char shift,
+                     const unsigned char *pixels, bool xor_pixels)
 {
-    char shift = x & 7;
-    char row;
-    unsigned offset = pixel_offset(x, y);
-
-    for (row = 0; row < 18; row++) {
-        unsigned bits;
-        char hi, lo;
-
-        if (row >= 16)
-            bits = 0x5555;
-        else if (row == 0 || row == 15)
-            bits = 0;
-        else {
-            bits = 0x7ffe ^ (tile_faces[(unsigned char)type][row - 1] << 1);
-            if (highlight)
-                bits ^= 0x7ffe;
+    unsigned char carry = 0, carry_mask = 0;
+    char i;
+    for (i = 0; i < 3; i++) {
+        unsigned char source_mask = i == 2 ? 0xfc : 0xff;
+        unsigned char bits = carry | (pixels[i] >> shift);
+        unsigned char mask = carry_mask | (source_mask >> shift);
+        if (col + i >= clip_left && col + i < clip_right) {
+            if (xor_pixels)
+                bitmap[offset] ^= bits;
+            else
+                bitmap[offset] = (bitmap[offset] & ~mask) | bits;
         }
-        hi = bits >> 8;
-        lo = bits;
-        if (y + row >= clip_top && y + row < clip_bottom) {
-            char col = x >> 3;
-            if (!shift) {
-                if (col >= clip_left && col < clip_right)
-                    bitmap[offset] = hi;
-                if (col + 1 >= clip_left && col + 1 < clip_right)
-                    bitmap[offset + 8] = lo;
-            } else {
-                if (col >= clip_left && col < clip_right)
-                    bitmap[offset] = (bitmap[offset] & (0xff << (8 - shift))) |
-                                     (hi >> shift);
-                if (col + 1 >= clip_left && col + 1 < clip_right)
-                    bitmap[offset + 8] = (hi << (8 - shift)) | (lo >> shift);
-                if (col + 2 >= clip_left && col + 2 < clip_right)
-                    bitmap[offset + 16] =
-                        (bitmap[offset + 16] & (0xff >> shift)) | (lo << (8 - shift));
+        carry = pixels[i] << (8 - shift);
+        carry_mask = source_mask << (8 - shift);
+        offset += 8;
+    }
+    if (carry_mask && col + 3 >= clip_left && col + 3 < clip_right) {
+        if (xor_pixels)
+            bitmap[offset] ^= carry;
+        else
+            bitmap[offset] = (bitmap[offset] & ~carry_mask) | carry;
+    }
+}
+
+static char exposed_corners(unsigned char index)
+{
+    const struct GameTile *t = &game.tiles[index];
+    unsigned char i;
+    char corners = 15; /* Top-left, top-right, bottom-left, bottom-right bits. */
+    for (i = game_neighbor_start(&game, index); i < GAME_TILES; i++) {
+        const struct GameTile *other = &game.tiles[i];
+        if (other->z != t->z || other->y > t->y + GAME_PITCH_Y)
+            break;
+        if (other->removed)
+            continue;
+        if (other->y < t->y + GAME_PITCH_Y && t->y < other->y + GAME_PITCH_Y) {
+            if (other->x + GAME_PITCH_X == t->x) {
+                if (other->y <= t->y)
+                    corners &= ~1;
+                if (other->y >= t->y)
+                    corners &= ~4;
+            }
+            if (t->x + GAME_PITCH_X == other->x) {
+                if (other->y <= t->y)
+                    corners &= ~2;
+                if (other->y >= t->y)
+                    corners &= ~8;
             }
         }
+        if (other->x == t->x) {
+            if ((unsigned)other->y + GAME_PITCH_Y == t->y)
+                corners &= ~3;
+            if ((unsigned)t->y + GAME_PITCH_Y == other->y)
+                corners &= ~12;
+        }
+    }
+    return corners;
+}
+
+static void trim_corners(unsigned char *pixels, char row, char corners)
+{
+    char ends = row == 1 ? corners & 3 :
+                row == GAME_FACE_HEIGHT - 2 ? corners >> 2 : 0;
+    if (ends & 1)
+        pixels[0] &= 0xbf;
+    if (ends & 2)
+        pixels[2] &= 0xdf;
+}
+
+static void tile(unsigned x, char y, char type, bool highlight, char corners)
+{
+    char shift = x & 7, col = x >> 3, row;
+    unsigned offset = pixel_offset(x, y);
+    for (row = 0; row < GAME_DRAW_HEIGHT; row++) {
+        unsigned char pixels[3] = {0, 0, 0};
+        if (row == GAME_FACE_HEIGHT) {
+            pixels[0] = 0x3f;
+            pixels[1] = 0xff;
+            pixels[2] = 0xf8;
+        } else if (row > 0 && row < GAME_FACE_HEIGHT - 1) {
+            const unsigned char *ink = tile_faces[(unsigned char)type][row - 1];
+            pixels[0] = ink[0] >> 1;
+            pixels[1] = (ink[0] << 7) | (ink[1] >> 1);
+            pixels[2] = (ink[1] << 7) | (ink[2] >> 1);
+            if (!highlight) {
+                pixels[0] ^= 0x7f;
+                pixels[1] ^= 0xff;
+                pixels[2] ^= 0xe0;
+            }
+        }
+        trim_corners(pixels, row, corners);
+        if (row > 1 && row < GAME_FACE_HEIGHT)
+            pixels[2] |= 0x08;
+        if (y + row >= clip_top && y + row < clip_bottom)
+            blit_row(offset, col, shift, pixels, false);
         if (((y + row) & 7) == 7)
             offset += 313;
         else
@@ -104,11 +166,12 @@ static void draw_tiles(void)
     unsigned char i;
     for (i = 0; i < GAME_TILES; i++) {
         const struct GameTile *t = &game.tiles[i];
-        if (!t->removed && (unsigned)t->x + 16 > (unsigned)clip_left * 8 &&
+        if (!t->removed && (unsigned)t->x + GAME_DRAW_WIDTH > (unsigned)clip_left * 8 &&
             t->x < (unsigned)clip_right * 8 &&
-            t->y + 18 > clip_top && t->y < clip_bottom)
+            t->y + GAME_DRAW_HEIGHT > clip_top && t->y < clip_bottom)
             tile(t->x, t->y, t->type,
-                 i == selected || i == cursor || i == hint_first || i == hint_second);
+                 i == selected || i == cursor || i == hint_first || i == hint_second,
+                 exposed_corners(i));
     }
 }
 
@@ -134,7 +197,7 @@ static void render_bitmap(void)
     memset(bitmap, 0, sizeof(bitmap));
     bitmap_text(9, 1, p"SHANGHAI - MAHJONG");
     bitmap_text(1, 2, p"B TEXT S SPLIT N RESTART D NEW Q QUIT");
-    bitmap_text(3, 23, p"R NEXT SPACE PICK U UNDO H HINT");
+    bitmap_text(3, 24, p"R NEXT SPACE PICK U UNDO H HINT");
     draw_status();
     draw_tiles();
 
@@ -152,47 +215,52 @@ static void render_bitmap(void)
 static void toggle_highlight(char chosen)
 {
     const struct GameTile *t;
-    unsigned rows[14];
+    unsigned long rows[GAME_FACE_HEIGHT - 2];
     unsigned tx, offset;
     unsigned char index;
-    char ty, row, shift;
+    char ty, row, shift, corners;
     if (chosen == GAME_NONE)
         return;
     t = &game.tiles[chosen];
     tx = t->x;
     ty = t->y;
-    for (row = 0; row < 14; row++)
-        rows[row] = 0x7ffe;
+    corners = exposed_corners(chosen);
+    for (row = 0; row < GAME_FACE_HEIGHT - 2; row++)
+        rows[row] = 0x7fffe0UL;
 
-    /* Higher tiles mask the selected face, including their stippled edges. */
+    /* Higher tiles mask the selected face, including their bottom/right edges. */
     for (index = chosen + 1; index < GAME_TILES; index++) {
-        unsigned cx, mask;
+        unsigned cx;
+        unsigned long mask;
         char cy, first, last;
         if (game.tiles[index].removed)
             continue;
         cx = game.tiles[index].x;
         cy = game.tiles[index].y;
-        if (cx >= tx + 15 || cx + 16 <= tx + 1 ||
-            cy >= ty + 15 || cy + 18 <= ty + 1)
+        if (cx >= tx + GAME_FACE_WIDTH - 1 || cx + GAME_DRAW_WIDTH <= tx + 1 ||
+            cy >= ty + GAME_FACE_HEIGHT - 1 || cy + GAME_DRAW_HEIGHT <= ty + 1)
             continue;
-        mask = (0xffffu >> (cx > tx ? cx - tx : 0)) &
-               (0xffffu << (cx < tx ? tx - cx : 0));
+        mask = 0xffffffUL;
+        if (cx > tx)
+            mask >>= cx - tx;
+        if (cx + GAME_DRAW_WIDTH < tx + 24)
+            mask &= 0xffffffUL << (tx + 24 - cx - GAME_DRAW_WIDTH);
         first = cy > ty + 1 ? cy - ty : 1;
-        last = cy + 18 < ty + 15 ? cy + 18 - ty : 15;
+        last = cy + GAME_DRAW_HEIGHT < ty + GAME_FACE_HEIGHT - 1 ?
+               cy + GAME_DRAW_HEIGHT - ty : GAME_FACE_HEIGHT - 1;
         for (row = first; row < last; row++)
             rows[row - 1] &= ~mask;
     }
 
     shift = tx & 7;
     offset = pixel_offset(tx, ty + 1);
-    for (row = 0; row < 14; row++) {
-        char hi = rows[row] >> 8, lo = rows[row];
-        bitmap[offset] ^= hi >> shift;
-        if (shift) {
-            bitmap[offset + 8] ^= (hi << (8 - shift)) | (lo >> shift);
-            bitmap[offset + 16] ^= lo << (8 - shift);
-        } else
-            bitmap[offset + 8] ^= lo;
+    for (row = 0; row < GAME_FACE_HEIGHT - 2; row++) {
+        unsigned char pixels[3];
+        pixels[0] = rows[row] >> 16;
+        pixels[1] = rows[row] >> 8;
+        pixels[2] = rows[row];
+        trim_corners(pixels, row + 1, corners);
+        blit_row(offset, tx >> 3, shift, pixels, true);
         offset += ((ty + row + 1) & 7) == 7 ? 313 : 1;
     }
 }
@@ -222,10 +290,11 @@ static void redraw_tile_area(unsigned char index)
     const struct GameTile *t = &game.tiles[index];
     char y;
     unsigned offset, width;
-    clip_left = t->x >> 3;
-    clip_right = (t->x + 23) >> 3;
-    clip_top = t->y & 0xf8;
-    clip_bottom = (t->y + 25) & 0xf8;
+    /* Include adjacent rims and rounded corners, even at unaligned origins. */
+    clip_left = t->x > 1 ? (t->x - 2) >> 3 : 0;
+    clip_right = (t->x + GAME_DRAW_WIDTH + 9) >> 3;
+    clip_top = t->y > 1 ? (t->y - 2) & 0xf8 : 0;
+    clip_bottom = (t->y + GAME_DRAW_HEIGHT + 9) & 0xf8;
     offset = (unsigned)(clip_top >> 3) * 320 + (unsigned)clip_left * 8;
     width = (unsigned)(clip_right - clip_left) * 8;
     /* Each character row is contiguous in the C64 bitmap's cell layout. */
@@ -325,7 +394,8 @@ void c64os_init(void)
     deal_seed = ((unsigned)*(volatile unsigned char *)C64OS_SDK_SERVICE_JIFFYMI << 8) |
                 *(volatile unsigned char *)C64OS_SDK_SERVICE_JIFFYLO;
 #endif
-    game_new(&game, deal_seed);
+    layout = GAME_TURTLE;
+    game_new(&game, deal_seed, layout);
     notice = p"CLICK TWO FREE MATCHES";
     os_layerpush(&layer);
     available = os_gfx_load();
@@ -364,6 +434,9 @@ void c64os_draw(void)
         c64os_put_text(13, 3, C_LGREY, p"Q - quit to File Manager");
         c64os_put_text(15, 3, C_LGREY, p"N - restart; D - new solvable deal");
         c64os_put_text(16, 3, C_LGREY, p"U - undo last pair; H - hint");
+        c64os_put_text(22, 3, C_LGREY,
+                       layout == GAME_TURTLE ? p"Layout: Turtle (menu to change)" :
+                                               p"Layout: Pyramid (menu to change)");
         c64os_put_text(17, 3, C_MGREY, p"Click two matching free tiles.");
         c64os_put_text(18, 3, C_MGREY, p"Free: uncovered, left OR right open.");
         c64os_put_text(19, 3, C_MGREY, p"Any flowers match; any seasons match.");
@@ -396,7 +469,12 @@ bool c64os_key(char petscii)
         choose_tile(cursor);
         return true;
     case ACTION_NEW:
-        game_new(&game, ++deal_seed);
+        game_new(&game, ++deal_seed, layout);
+        break;
+    case ACTION_TURTLE:
+    case ACTION_PYRAMID:
+        layout = petscii == ACTION_TURTLE ? GAME_TURTLE : GAME_PYRAMID;
+        game_new(&game, ++deal_seed, layout);
         break;
     case ACTION_RESTART:
         game_restart(&game);
@@ -444,6 +522,9 @@ char c64os_msgcmd(char cmd, char x, bool *handled)
         if ((x == ACTION_BITMAP &&
              (C64OS_REDRAW_FLAGS & C64OS_GFX_FULLSCREEN)) ||
             (x == ACTION_SPLIT && C64OS_GFX_SPLIT != 24))
+            return MNU_SEL;
+        if ((x == ACTION_TURTLE && layout == GAME_TURTLE) ||
+            (x == ACTION_PYRAMID && layout == GAME_PYRAMID))
             return MNU_SEL;
         return MNU_ENABLED;
     case MC_MNU:
