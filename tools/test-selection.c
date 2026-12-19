@@ -3,7 +3,7 @@
 #include <assert.h>
 #ifdef OSCAR_NATIVE_ALL
 #include <stdlib.h>
-#pragma region(main, 0x0880, 0xc000, , , {code, data, bss, heap, stack})
+#pragma region(main, 0x0880, 0xcc00, , , {code, data, bss, heap, stack})
 #pragma heapsize(0)
 #pragma stacksize(512)
 #undef assert
@@ -14,6 +14,11 @@ static void test_fail(unsigned line)
     exit(-1);
 }
 #endif
+#define SHANGHAI_NO_PAUSE
+#include "../c64os.h"
+static char test_himem_use = C64OS_HIMEM_BITMAP;
+#undef C64OS_HIMEM_USE
+#define C64OS_HIMEM_USE test_himem_use
 /* Ignore Oscar64's PETSCII literal prefix in this host-side test. */
 #define p
 #include "../main.c"
@@ -21,6 +26,8 @@ static void test_fail(unsigned line)
 #undef p
 
 static unsigned uploads;
+static unsigned timer_queues, alerts;
+static bool timer_full;
 void os_layerpush(struct C64OSLayer *p) {}
 void os_markredraw(char i) {}
 void os_quitapp(void) {}
@@ -29,13 +36,28 @@ void os_gfx_unload(void) {}
 void os_gfx_set(const struct C64OSGfxCtx *p) {}
 void os_gfx_flags(char f) {}
 void os_gfx_bitmap(const char *p) { uploads++; }
-void os_alert(void) {}
+void os_alert(void) { alerts++; }
+bool os_timequeue(struct C64OSTimer *timer)
+{
+    timer_queues++;
+    if (timer_full)
+        return false;
+    timer->status &= ~C64OS_SDK_TIMERS_TCANCEL;
+    return true;
+}
 void c64os_clear_text(char c, char f) {}
 void c64os_put_text(char r, char c, char color, const char *s) {}
 char c64os_scrcode(char c) { return c & 63; }
+/* Deterministic stand-in for the OS font glyph read from RAM under I/O. */
+void c64os_font_glyph(char *dst, char code)
+{
+    for (unsigned i = 0; i < 8; i++)
+        dst[i] = (char)(((unsigned char)code * 8 + i) * 31);
+}
 void c64os_draw_thunk(void) {}
 void c64os_kprnt_thunk(void) {}
 void c64os_mouse_thunk(void) {}
+void c64os_timer_thunk(void) {}
 
 static void fixed_deal(void)
 {
@@ -110,6 +132,42 @@ static void check_deselection(void)
 static bool bitmap_pixel(unsigned x, unsigned char y)
 {
     return ((unsigned char)bitmap[pixel_offset(x, y)] & (0x80 >> (x & 7))) != 0;
+}
+
+static void victory_deal(void)
+{
+    fixed_deal();
+    for (unsigned i = 0; i < GAME_TILES; i++)
+        game.tiles[i].removed = i != 0 && i != 11;
+    game.tiles[0].type = game.tiles[11].type = GAME_DOTS;
+    game.remaining = 2;
+    cursor = selected = hint_first = hint_second = GAME_NONE;
+    notice = "CHOOSE MATCHING TILE";
+    render_bitmap();
+}
+
+static void check_victory(void)
+{
+    victory_deal();
+    choose_tile(0);
+    choose_tile(11);
+    assert(!game.remaining);
+#ifdef OSCAR_NATIVE_ALL
+    assert(!strcmp(notice, p"YOU WIN! D NEW N RESTART"));
+#else
+    assert(!strcmp(notice, "YOU WIN! D NEW N RESTART"));
+#endif
+    /* No victory picture: the cleared board stays empty. */
+    for (unsigned y = 64; y < 144; y++)
+        for (unsigned x = 72; x < 224; x++)
+            assert(!bitmap_pixel(x, y));
+    check_reference();
+    undo_pair();
+    assert(game.remaining == 2);
+    check_reference();
+    assert(c64os_key(ACTION_RESTART));
+    assert(game.remaining == 144 && !game.history_count);
+    check_reference();
 }
 
 static void check_tile_edges(void)
@@ -337,70 +395,39 @@ static void check_undo_and_hints(void)
 }
 
 /* Independently find a solution using the public rules, not the deal PRNG. */
-static bool take_forced_pair(unsigned char z)
+/* game_new leaves the order it dealt in game.history; replaying it proves the
+ * deal is solvable under the real rules (game_remove checks freeness). */
+static void replay_deal(void)
 {
-    unsigned char first[36], second[36];
-    bool blocked[36];
-    memset(first, GAME_NONE, sizeof(first));
-    memset(second, GAME_NONE, sizeof(second));
-    memset(blocked, 0, sizeof(blocked));
-    for (unsigned i = 0; i < GAME_TILES; i++)
-        if (game.tiles[i].z == z && !game.tiles[i].removed) {
-            unsigned char type = game.tiles[i].type;
-            unsigned char group = type >= 38 ? 35 : type >= 34 ? 34 : type;
-            if (!game_free(&game, i))
-                blocked[group] = true;
-            else if (first[group] == GAME_NONE)
-                first[group] = i;
-            else
-                second[group] = i;
-        }
-    for (unsigned i = 0; i < 36; i++)
-        if (!blocked[i] && second[i] != GAME_NONE) {
-            assert(game_remove(&game, first[i], second[i]));
-            return true;
-        }
-    return false;
+    static struct GamePair order[GAME_TILES / 2];
+    memcpy(order, game.history, sizeof(order));
+    for (unsigned i = 0; i < GAME_TILES / 2; i++)
+        assert(game_remove(&game, order[i].first, order[i].second));
 }
 
-static void solve_layer(unsigned char z)
+/* Different seeds must move pairs around, not only relabel them, and pairs
+ * must span rows and layers rather than staying inside one row. */
+static void check_deal_shapes(unsigned char shape)
 {
-    unsigned char a = 0, b = 1, start = game.history_count;
-    bool forced[72];
-    unsigned long attempts = 0;
-    for (;;) {
-        bool removed = false, remaining = false;
-        assert(++attempts < 100000UL);
-        /* When every remaining tile of a kind is free, clearing it is safe.
-         * Do not enumerate permutations of these commuting removals. */
-        if (a == 0 && b == 1 && take_forced_pair(z)) {
-            forced[game.history_count - 1] = true;
-            continue;
+    static unsigned char partner[GAME_TILES], previous[GAME_TILES];
+    unsigned same_partner = 0, cross_layer = 0, cross_row = 0;
+    for (unsigned seed = 1; seed <= 20; seed++) {
+        game_new(&game, seed, shape);
+        for (unsigned i = 0; i < GAME_TILES / 2; i++) {
+            unsigned char a = game.history[i].first, b = game.history[i].second;
+            partner[a] = b;
+            partner[b] = a;
+            cross_layer += game.tiles[a].z != game.tiles[b].z;
+            cross_row += game.tiles[a].y != game.tiles[b].y;
         }
-        for (; a < GAME_TILES && !removed; a++, b = a + 1)
-            if (game.tiles[a].z == z && game_free(&game, a))
-                for (; b < GAME_TILES; b++)
-                    if (game.tiles[b].z == z && game_remove(&game, a, b)) {
-                        removed = true;
-                        break;
-                    }
-        if (removed) {
-            forced[game.history_count - 1] = false;
-            a = 0;
-            b = 1;
-            continue;
-        }
-        for (unsigned i = 0; i < GAME_TILES; i++)
-            if (game.tiles[i].z == z && !game.tiles[i].removed)
-                remaining = true;
-        if (!remaining)
-            return;
-        do {
-            assert(game.history_count > start);
-            assert(game_undo(&game, &a, &b));
-        } while (forced[game.history_count]);
-        b++;
+        if (seed > 1)
+            for (unsigned i = 0; i < GAME_TILES; i++)
+                same_partner += partner[i] == previous[i];
+        memcpy(previous, partner, sizeof(previous));
     }
+    /* 19 seed pairs x 144 tiles: identical pairings would give 2736. */
+    assert(same_partner < 300);
+    assert(cross_layer > 200 && cross_row > 400);
 }
 
 static void check_random_deals(void)
@@ -431,8 +458,7 @@ static void check_random_deals(void)
             assert(counts[i] == (i < 34 ? 4 : 1));
         game_new(&game, seeds[s], GAME_PYRAMID);
         assert(!memcmp(initial, game.tiles, sizeof(initial)));
-        for (int z = 3; z >= 0; z--)
-            solve_layer(z);
+        replay_deal();
         assert(!game.remaining && game.history_count == 72);
         while (game.history_count)
             assert(game_undo(&game, &first, &second));
@@ -609,14 +635,7 @@ static void check_turtle(void)
         assert(game.tiles[7].y + GAME_FACE_HEIGHT - game.tiles[91].y >= 8);
         assert(!game_free(&game, 7));
         assert(game_hit(&game, 290, 115) == 44);
-        turtle_take(143, 42, false);
-        for (int z = 3; z >= 0; z--) {
-            if (z == 0) {
-                turtle_take(44, 0, false);
-                turtle_take(43, 11, false);
-            }
-            solve_layer(z);
-        }
+        replay_deal();
         assert(!game.remaining && game.history_count == 72);
         if (draw) {
             memcpy(solution, game.history, sizeof(solution));
@@ -738,14 +757,91 @@ static void check_tile_faces(void)
     }
 }
 
+/* Following game_hint clears every deal. After some arbitrary (greedy) first
+ * moves, a hint that still reports the repaired solution as valid must also
+ * lead to a clear board. game_hint must leave the board as it found it. */
+static void check_solution_hints(void)
+{
+    static struct GameTile before[GAME_TILES];
+    unsigned char first, second;
+    unsigned off = 0, recovered = 0;
+    for (unsigned char shape = 0; shape < 2; shape++)
+        for (unsigned seed = 1; seed <= 24; seed++) {
+            unsigned detour = seed % 6;
+            game_new(&game, seed, shape);
+            for (unsigned k = 0; k < detour && game_find_pair(&game, &first, &second); k++)
+                assert(game_remove(&game, first, second));
+            memcpy(before, game.tiles, sizeof(before));
+            if (!game_hint(&game, &first, &second)) {
+                assert(!memcmp(before, game.tiles, sizeof(before)));
+                assert(detour);
+                off++;
+                while (game.history_count)
+                    assert(game_undo(&game, &first, &second));
+                assert(game_hint(&game, &first, &second));
+                continue;
+            }
+            recovered += detour != 0;
+            while (game.remaining) {
+                memcpy(before, game.tiles, sizeof(before));
+                assert(game_hint(&game, &first, &second));
+                assert(!memcmp(before, game.tiles, sizeof(before)));
+                assert(first != GAME_NONE && second != GAME_NONE);
+                assert(game_remove(&game, first, second));
+            }
+            assert(game_hint(&game, &first, &second) && first == GAME_NONE);
+        }
+    assert(recovered > 0);
+    (void)off;
+}
+
+/* The host has no jiffy clock: every pair is instant (30 points) and the
+ * clear bonus is 1000 + 3600. Undo costs 80, a hint 100 or half the score,
+ * and the clear bonus is given once per deal. N and D reset the score. */
+static void play_hint_pair(void)
+{
+    unsigned char first, second;
+    assert(game_hint(&game, &first, &second) && first != GAME_NONE);
+    choose_tile(first);
+    choose_tile(second);
+}
+
+static void check_scoring(void)
+{
+    unsigned char first, second;
+    assert(c64os_key(ACTION_NEW));
+    assert(score == 0);
+    play_hint_pair();
+    assert(score == 30 && game.history_count == 1);
+    assert(c64os_key(ACTION_UNDO));
+    assert(score == 0);
+    play_hint_pair();
+    play_hint_pair();
+    assert(score == 60);
+    assert(c64os_key(ACTION_HINT) && hint_first != GAME_NONE);
+    assert(score == 30);
+    while (game.remaining)
+        play_hint_pair();
+    assert(score == 6730);   /* 30 + 70 * 30 + 1000 + 3600 */
+    assert(c64os_key(ACTION_UNDO));
+    assert(score == 6730 - 80);
+    play_hint_pair();       /* no second clear bonus */
+    assert(!game.remaining && score == 6730 - 50);
+    assert(c64os_key(ACTION_HINT));       /* nothing to show: free */
+    assert(score == 6730 - 50);
+    assert(game_undo(&game, &first, &second));
+    assert(c64os_key(ACTION_HINT) && score == 6730 - 150);
+    assert(c64os_key(ACTION_RESTART));
+    assert(score == 0);
+}
+
 int main(void)
 {
     unsigned char i;
     unsigned pairs = 0;
     check_rules();
     available = prepared = true;
-    for (unsigned i = 0; i < sizeof(font); i++)
-        font[i] = i * 31;
+    check_victory();
     check_corner_removals();
     check_deselection();
     check_tile_edges();
@@ -754,6 +850,10 @@ int main(void)
     check_bonus_matching();
     check_tile_faces();
     check_random_deals();
+    check_solution_hints();
+    check_scoring();
+    check_deal_shapes(GAME_PYRAMID);
+    check_deal_shapes(GAME_TURTLE);
     check_staggered_sides();
     check_turtle();
     fixed_deal();
@@ -769,7 +869,7 @@ int main(void)
             b = game_next(&game, b);
         choose_tile(a);
         choose_tile(b);
-        assert(selected == a && cursor == b && game.remaining == 144);
+        assert(selected == a && cursor == a && game.remaining == 144);
         check_reference();
         choose_tile(a);
         assert(selected == GAME_NONE && cursor == GAME_NONE);

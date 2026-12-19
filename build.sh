@@ -3,10 +3,15 @@
 #   ./build.sh                 build build/Shanghai/ (main.o, menu.m, about.t)
 #   ./build.sh --deploy        also copy the bundle into the IDE64 image copy
 #   ./build.sh --deploy --run  deploy, then boot C64 OS in VICE
+# Deploy uses cfs011mount (Linux, FUSE) when available, otherwise
+# scripts/deploy_cfs.py, which rewrites the existing bundle files in the image
+# in place (Windows; the app must have been deployed once with cfs011mount).
+# Set X64SC to VICE's x64sc if it is not on PATH.
 set -eu
 cd "$(dirname "$0")"
 
 OSCAR64="${OSCAR64:-oscar64}"
+X64SC="${X64SC:-x64sc}"
 APP_NAME="Shanghai"
 HDD_IMAGE="${HDD_IMAGE:-vice/c64os_ide64_c64os_1_09.hdd}"
 IDE64_CRT="${IDE64_CRT:-vice/idedos20190819-c64.crt}"
@@ -49,10 +54,16 @@ bundle = Path(sys.argv[1])
 payload = Path('build/main.bin').read_bytes()
 
 APPBASE = 0x0900
-LIMIT = 0xa100
+# C64 OS 1.09 on this setup: the page pool is $09-$7F (mappgfst = $7F) and
+# the system plus gfx.lib hold $75-$7F while Shanghai runs. Utilities (About
+# This App) and quit-to-File-Manager need free pages from the same pool; with
+# too few left they fail and the machine jams. About This App holds 7 pages
+# and briefly takes 3 more while loading, so keep $68-$74 (13 pages) free.
+LIMIT = 0x6800
 end = APPBASE + len(payload)
 if end > LIMIT:
-    raise SystemExit(f'main.o too large: ends at ${end:04x}, limit ${LIMIT:04x}')
+    raise SystemExit(f'main.o too large: ends at ${end:04x}, limit ${LIMIT:04x} '
+                     '(leave free pages for Utilities and quit)')
 vectors = [payload[i] | (payload[i + 1] << 8) for i in range(0, 10, 2)]
 for i, v in enumerate(vectors[:3]):
     if not APPBASE <= v < end:
@@ -92,13 +103,27 @@ PY
 
 printf 'Bundle ready: %s\n' "$BUNDLE"
 
+vice_running() {
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -x x64sc >/dev/null 2>&1
+    elif command -v tasklist >/dev/null 2>&1; then
+        tasklist 2>/dev/null | grep -qi '^x64sc'
+    else
+        return 1
+    fi
+}
+
 if [ "$DEPLOY" -eq 1 ]; then
-    command -v cfs011mount >/dev/null 2>&1 || { printf 'Missing tool: cfs011mount\n' >&2; exit 1; }
-    if pgrep -x x64sc >/dev/null 2>&1; then
+    if vice_running; then
         printf 'Close VICE before deploying (the image may be in use).\n' >&2
         exit 1
     fi
     [ -f "$WORK_IMAGE" ] || cp "$HDD_IMAGE" "$WORK_IMAGE"
+fi
+
+if [ "$DEPLOY" -eq 1 ] && ! command -v cfs011mount >/dev/null 2>&1; then
+    python3 scripts/deploy_cfs.py "$WORK_IMAGE" "$APP_NAME" "$BUNDLE"
+elif [ "$DEPLOY" -eq 1 ]; then
     mkdir -p "$MOUNT_DIR"
     cfs011mount "$WORK_IMAGE" "$MOUNT_DIR"
     trap 'fusermount -u "$MOUNT_DIR"' EXIT
@@ -119,8 +144,9 @@ if [ "$DEPLOY" -eq 1 ]; then
 fi
 
 if [ "$RUN" -eq 1 ]; then
-    command -v x64sc >/dev/null 2>&1 || { printf 'Missing tool: x64sc\n' >&2; exit 1; }
+    command -v "$X64SC" >/dev/null 2>&1 ||
+        { printf 'Missing tool: x64sc (put it on PATH or set X64SC)\n' >&2; exit 1; }
     printf 'Booting C64 OS; at the READY prompt C64 OS loads automatically.\n'
-    x64sc +saveres -cartcrt "$IDE64_CRT" -IDE64image1 "$WORK_IMAGE" \
+    "$X64SC" +saveres -cartcrt "$IDE64_CRT" -IDE64image1 "$WORK_IMAGE" \
         -keybuf 'load"c64os",12\nrun\n'
 fi

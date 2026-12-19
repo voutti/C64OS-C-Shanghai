@@ -46,7 +46,14 @@ struct Game {
     unsigned char history_count;
 };
 
+/* Deal a solvable board. Its removal order (a solution) is left in
+ * game->history; history_count is 0. It is also kept for game_hint. */
 void game_new(struct Game *game, unsigned short seed, unsigned char layout);
+/* A pair that keeps the board solvable: the next pair of the dealt solution,
+ * repaired for the pairs removed so far. False when the repaired solution
+ * no longer works (undo to get back on it). True with GAME_NONE when the
+ * board is empty. Needs the game most recently passed to game_new. */
+bool game_hint(struct Game *game, unsigned char *first, unsigned char *second);
 void game_restart(struct Game *game);
 bool game_free(const struct Game *game, unsigned char index);
 /* Requires a valid index; removed tiles retain their sorted coordinates. */

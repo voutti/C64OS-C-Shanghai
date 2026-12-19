@@ -1,6 +1,6 @@
 /* c64os.h - C64 OS application API for the Oscar64 runtime (c64os.c).
  *
- * The application provides four callbacks (see bottom) and may call the
+ * The application provides callbacks (see bottom) and may call the
  * os_* wrappers. All wrappers swap the compiler's zero-page registers out
  * and the OS's workspace back in around the KERNAL call, so they may be
  * called freely from any callback.
@@ -77,6 +77,13 @@ struct C64OSGfxCtx {
     char border_background;
 };
 
+struct C64OSTimer {
+    unsigned char time[3];
+    unsigned char status;
+    void *trigger;
+    unsigned char value[3];
+};
+
 #ifdef __C64__
 #define C64OS_CHECK_OFFSET(type, field, offset) \
     static_assert(offsetof(struct type, field) == (offset), #field)
@@ -96,6 +103,10 @@ C64OS_CHECK_OFFSET(C64OSGfxCtx, mode, C64OS_SDK_GFX_GVIDMODE);
 C64OS_CHECK_OFFSET(C64OSGfxCtx, screen_colors, C64OS_SDK_GFX_GCOLHPTR);
 C64OS_CHECK_OFFSET(C64OSGfxCtx, multi_colors, C64OS_SDK_GFX_GCOLMPTR);
 C64OS_CHECK_OFFSET(C64OSGfxCtx, border_background, C64OS_SDK_GFX_GBGCOL);
+C64OS_CHECK_OFFSET(C64OSTimer, time, C64OS_SDK_TIMERS_TTIME);
+C64OS_CHECK_OFFSET(C64OSTimer, status, C64OS_SDK_TIMERS_TSTAT);
+C64OS_CHECK_OFFSET(C64OSTimer, trigger, C64OS_SDK_TIMERS_TTRIG);
+C64OS_CHECK_OFFSET(C64OSTimer, value, C64OS_SDK_TIMERS_TVALU);
 #undef C64OS_CHECK_OFFSET
 static_assert(sizeof(struct C64OSLayer) == C64OS_SDK_SCREEN_SLSIZE, "Layer SDK size mismatch");
 static_assert(sizeof(struct C64OSDrawCtx) == C64OS_SDK_CTXDRAW_D_SIZE, "Draw context SDK size mismatch");
@@ -128,6 +139,7 @@ static_assert(sizeof(struct C64OSGfxCtx) == C64OS_SDK_GFX_GBMAPPTR, "Graphics co
 extern void c64os_draw_thunk(void);
 extern void c64os_kprnt_thunk(void);
 extern void c64os_mouse_thunk(void);
+extern void c64os_timer_thunk(void);
 
 /* KERNAL call wrappers */
 void os_layerpush(struct C64OSLayer *layer);
@@ -160,12 +172,19 @@ void os_gfx_set(const struct C64OSGfxCtx *ctx);
 void os_gfx_flags(char flags);
 void os_gfx_bitmap(const char *bitmap);
 void os_alert(void);
+/* Deferred main-loop timer only: never set TREALTM on a C trigger.
+ * False means the queue is full; the caller must report the failure.
+ * Set TCANCEL in status to cancel before releasing the timer's storage. */
+bool os_timequeue(struct C64OSTimer *timer);
 
 /* Direct buffer drawing: writes the OS compositing buffers without any
  * KERNAL call or zero-page swap. Call only from the draw callback (the OS
  * banks I/O out there, so the color buffer at $D800 is writable RAM).
  * Output is unclipped; avoid row 0 (menu bar) and row 24 (status bar). */
 char c64os_scrcode(char petscii);
+/* Copy the 8 bytes of one OS font glyph (RAM under I/O) to dst. Safe from
+ * any callback: banks all-RAM briefly with interrupts masked. */
+void c64os_font_glyph(char *dst, char screencode);
 void c64os_put_text(char row, char col, char color, const char *petscii);
 void c64os_clear_text(char color, char petscii_fill);
 
@@ -177,6 +196,7 @@ unsigned c64os_stack_free(void);
 void c64os_init(void);      /* app initializer: push your layer here */
 void c64os_willquit(void);  /* teardown: release what init acquired */
 void c64os_draw(void);      /* layer draw notification */
+void c64os_tick(void);      /* deferred timer notification */
 
 /* Printable key notification (layer kprnt via c64os_kprnt_thunk).
  * Return true when handled; false propagates the event. */

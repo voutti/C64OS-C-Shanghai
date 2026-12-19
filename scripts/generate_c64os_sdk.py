@@ -21,10 +21,12 @@ SOURCES = {
     "IO": ("s/io.s", None),
     "SCREEN": ("s/screen.s", None),
     "SERVICE": ("s/service.s", None),
+    "TIMERS": ("s/timers.s", None),
     "KERNAL_INPUT": ("h/input.h", "linp"),
     "KERNAL_SCREEN": ("h/screen.h", "lscr"),
     "KERNAL_SERVICE": ("h/service.h", "lser"),
     "KERNAL_TOOLKIT": ("h/toolkit.h", "ltkt"),
+    "KERNAL_TIMERS": ("h/timers.h", "ltim"),
 }
 OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul}
 

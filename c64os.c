@@ -50,11 +50,18 @@
 #pragma region(zeropage, 0x32, 0x3f, , , {zeropage})
 #pragma region(appvec, 0x0900, 0x090a, , , {appvec})
 #pragma region(startup, 0x090a, 0x0960, , , {startup})
-#pragma region(main, 0x0960, 0x6800, , , {code, data, bss, stack})
+/* End of the application image. Keep it tight: C64 OS allocates the pages the
+ * file covers from the same pool it later needs for loading Utilities (About
+ * This App) and the next application on quit. With no free pages left, those
+ * loads fail and the machine jams. build.sh checks the headroom. */
+#ifndef C64OS_APP_END
+#define C64OS_APP_END 0x67ff   /* tail byte at $67FF: last page $67 */
+#endif
+#pragma region(main, 0x0960, C64OS_APP_END, , , {code, data, bss, stack})
 /* One initialized byte above the stack: the emitted image then covers
  * code, data, bss and stack, so C64 OS allocates all their pages. */
-#pragma region(tail, 0x6800, 0x6801, , , {tail})
-#pragma stacksize(512)
+#pragma region(tail, C64OS_APP_END, C64OS_APP_END + 1, , , {tail})
+#pragma stacksize(256)
 #pragma heapsize(0)
 
 #define C64OS_INITEXTERN C64OS_SDK_APP_INITEXTERN
@@ -88,6 +95,7 @@ static char ext_table[] = {
     C64OS_SDK_KERNAL_SERVICE_SETFLAGS_LINK, /* 39 */
     C64OS_SDK_KERNAL_SERVICE_ALERT_LINK, /* 42 */
     C64OS_SDK_KERNAL_INPUT_READMOUSE_LINK, /* 45 */
+    C64OS_SDK_KERNAL_TIMERS_TIMEQUE_LINK, /* 48 */
     0xff                /* terminator */
 };
 
@@ -131,30 +139,30 @@ __asm c64os_slot_calc
 __asm c64os_slot_save
 {
     jsr c64os_slot_calc
-    sta .sa + 1
-    stx .sa + 2
+    sta l_sa + 1
+    stx l_sa + 2
     clc
     adc #ZPA_LEN
-    sta .sb + 1
+    sta l_sb + 1
     txa
     adc #0
-    sta .sb + 2
+    sta l_sb + 2
     ldx #0
-.la:
+l_la:
     lda ZPA_BASE, x
-.sa:
+l_sa:
     sta $ffff, x
     inx
     cpx #ZPA_LEN
-    bne .la
+    bne l_la
     ldx #0
-.lb:
+l_lb:
     lda ZPB_BASE, x
-.sb:
+l_sb:
     sta $ffff, x
     inx
     cpx #ZPB_LEN
-    bne .lb
+    bne l_lb
     rts
 }
 
@@ -162,28 +170,28 @@ __asm c64os_slot_save
 __asm c64os_slot_load
 {
     jsr c64os_slot_calc
-    sta .ra + 1
-    stx .ra + 2
+    sta l_ra + 1
+    stx l_ra + 2
     clc
     adc #ZPA_LEN
-    sta .rb + 1
+    sta l_rb + 1
     txa
     adc #0
-    sta .rb + 2
+    sta l_rb + 2
     ldx #0
-.ra:
+l_ra:
     lda $ffff, x
     sta ZPA_BASE, x
     inx
     cpx #ZPA_LEN
-    bne .ra
+    bne l_ra
     ldx #0
-.rb:
+l_rb:
     lda $ffff, x
     sta ZPB_BASE, x
     inx
     cpx #ZPB_LEN
-    bne .rb
+    bne l_rb
     rts
 }
 
@@ -196,49 +204,49 @@ __asm c64os_enter
 {
     cld
     ldx #0
-.soa:
+l_soa:
     lda ZPA_BASE, x
     sta c64os_os_a, x
     inx
     cpx #ZPA_LEN
-    bne .soa
+    bne l_soa
     ldx #0
-.sob:
+l_sob:
     lda ZPB_BASE, x
     sta c64os_os_b, x
     inx
     cpx #ZPB_LEN
-    bne .sob
+    bne l_sob
     lda c64os_depth
-    beq .fresh
+    beq l_fresh
     jsr c64os_slot_load
     inc c64os_depth
-    jmp .go
-.fresh:
+    jmp l_go
+l_fresh:
     inc c64os_depth
     lda #<StackEnd - 2
     sta __sp
     lda #>StackEnd - 2
     sta __sp + 1
-.go:
-    jsr .call
+l_go:
+    jsr l_call
     dec c64os_depth
     ldx #0
-.loa:
+l_loa:
     lda c64os_os_a, x
     sta ZPA_BASE, x
     inx
     cpx #ZPA_LEN
-    bne .loa
+    bne l_loa
     ldx #0
-.lob:
+l_lob:
     lda c64os_os_b, x
     sta ZPB_BASE, x
     inx
     cpx #ZPB_LEN
-    bne .lob
+    bne l_lob
     rts
-.call:
+l_call:
     jmp (c64os_tgt)
 }
 
@@ -247,19 +255,19 @@ __asm c64os_to_os
 {
     jsr c64os_slot_save
     ldx #0
-.la:
+l_la:
     lda c64os_os_a, x
     sta ZPA_BASE, x
     inx
     cpx #ZPA_LEN
-    bne .la
+    bne l_la
     ldx #0
-.lb:
+l_lb:
     lda c64os_os_b, x
     sta ZPB_BASE, x
     inx
     cpx #ZPB_LEN
-    bne .lb
+    bne l_lb
     rts
 }
 
@@ -267,19 +275,19 @@ __asm c64os_to_os
 __asm c64os_from_os
 {
     ldx #0
-.sa:
+l_sa:
     lda ZPA_BASE, x
     sta c64os_os_a, x
     inx
     cpx #ZPA_LEN
-    bne .sa
+    bne l_sa
     ldx #0
-.sb:
+l_sb:
     lda ZPB_BASE, x
     sta c64os_os_b, x
     inx
     cpx #ZPB_LEN
-    bne .sb
+    bne l_sb
     jmp c64os_slot_load
 }
 
@@ -367,19 +375,19 @@ __asm c64os_sys_ctxdrawstr
 {
     jsr c64os_to_os
     lda c64os_arg_x
-    sta .ld + 1
+    sta l_ld + 1
     lda c64os_arg_y
-    sta .ld + 2
-.loop:
-.ld:
+    sta l_ld + 2
+l_loop:
+l_ld:
     lda $ffff
-    beq .done
+    beq l_done
     jsr ext_table + 21
-    inc .ld + 1
-    bne .loop
-    inc .ld + 2
-    jmp .loop
-.done:
+    inc l_ld + 1
+    bne l_loop
+    inc l_ld + 2
+    jmp l_loop
+l_done:
     jmp c64os_from_os
 }
 
@@ -414,13 +422,25 @@ __asm c64os_sys_readmouse
     jmp c64os_from_os
 }
 
+__asm c64os_sys_timequeue
+{
+    jsr c64os_to_os
+    ldx c64os_arg_x
+    ldy c64os_arg_y
+    jsr ext_table + 48
+    lda #0
+    rol
+    sta c64os_arg_a
+    jmp c64os_from_os
+}
+
 __asm c64os_sys_loadgfx
 {
     jsr c64os_to_os
     // Exceptions unwind to this OS-side frame, before restoring C registers.
     jsr $03bc
-    lda #<.failed
-    ldx #>.failed
+    lda #<l_failed
+    ldx #>l_failed
     jsr $03ca
     lda #3
     ldx #$47          // PETSCII "gf"
@@ -429,7 +449,7 @@ __asm c64os_sys_loadgfx
     dec $c7
     sta c64os_arg_a
     jmp c64os_from_os
-.failed:
+l_failed:
     lda #0
     sta c64os_arg_a
     jmp c64os_from_os
@@ -438,7 +458,7 @@ __asm c64os_sys_loadgfx
 __asm c64os_sys_unloadgfx
 {
     jsr c64os_to_os
-    lda #C64OS_SDK_SERVICE_SLUNLOAD
+    lda #<C64OS_SDK_SERVICE_SLUNLOAD
     ldx #$47
     ldy #$46
     jsr ext_table + 33
@@ -472,34 +492,34 @@ __asm c64os_sys_alert
 __asm c64os_bitmap_copy
 {
     lda c64os_arg_x
-    sta .read + 1
-    sta .tailread + 1
+    sta l_read + 1
+    sta l_tailread + 1
     lda c64os_arg_y
-    sta .read + 2
+    sta l_read + 2
     lda #$e0
-    sta .write + 2
+    sta l_write + 2
     ldx #31
     ldy #0
-.page:
-.read:
+l_page:
+l_read:
     lda $ffff, y
-.write:
+l_write:
     sta $e000, y
     iny
-    bne .page
-    inc .read + 2
-    inc .write + 2
+    bne l_page
+    inc l_read + 2
+    inc l_write + 2
     dex
-    bne .page
-    lda .read + 2
-    sta .tailread + 2
-.tail:
-.tailread:
+    bne l_page
+    lda l_read + 2
+    sta l_tailread + 2
+l_tail:
+l_tailread:
     lda $ffff, y
     sta $ff00, y
     iny
     cpy #$40         // Exactly 8000 bytes; preserve sprites and IRQ vectors.
-    bne .tail
+    bne l_tail
     rts
 }
 
@@ -520,7 +540,7 @@ __asm c64os_present_impl
     ora #$04          // all RAM: $DC00 and $D800 are the RAM under I/O
     sta $01
     ldx #0
-.c1:
+l_c1:
     lda $0400, x
     sta $dc00, x
     lda $0500, x
@@ -528,43 +548,88 @@ __asm c64os_present_impl
     lda $0600, x
     sta $de00, x
     inx
-    bne .c1
-.c2:
+    bne l_c1
+l_c2:
     lda $0700, x
     sta $df00, x
     inx
     cpx #$e8
-    bne .c2
+    bne l_c2
     // Colors: RAM $D800 -> color RAM, one page at a time through a bounce
     // buffer, flipping the bank between read and write.
     lda #$d8
-    sta .rd + 2
-    sta .wr + 2
+    sta l_rd + 2
+    sta l_wr + 2
     ldy #4
-.pg:
+l_pg:
     ldx #0
-.rd:
+l_rd:
     lda $d800, x
     sta c64os_bounce, x
     inx
-    bne .rd
+    bne l_rd
     lda $01
     ora #$01          // %101: I/O in
     sta $01
-.cp:
+l_cp:
     lda c64os_bounce, x
-.wr:
+l_wr:
     sta $d800, x
     inx
-    bne .cp
+    bne l_cp
     lda $01
     and #$f8
     ora #$04
     sta $01
-    inc .rd + 2
-    inc .wr + 2
+    inc l_rd + 2
+    inc l_wr + 2
     dey
-    bne .pg
+    bne l_pg
+    pla
+    sta $01
+    plp
+    rts
+}
+
+/**
+ * @brief Copy one 8-byte glyph of the OS font (RAM under I/O at $D000).
+ * @note Inputs: c64os_arg_a = screen code, c64os_arg_x/y = destination.
+ * Works with I/O visible or hidden; restores $01 and the interrupt flag.
+ */
+__asm c64os_glyph_impl
+{
+    lda c64os_arg_x
+    sta l_wr + 1
+    lda c64os_arg_y
+    sta l_wr + 2
+    lda #0
+    sta l_rd + 2
+    lda c64os_arg_a
+    asl
+    rol l_rd + 2
+    asl
+    rol l_rd + 2
+    asl
+    rol l_rd + 2
+    sta l_rd + 1
+    lda l_rd + 2
+    ora #$d0
+    sta l_rd + 2
+    php
+    sei
+    lda $01
+    pha
+    and #$f8
+    ora #$04          // all RAM: the font under I/O becomes readable
+    sta $01
+    ldx #0
+l_rd:
+    lda $d000, x
+l_wr:
+    sta $ffff, x
+    inx
+    cpx #8
+    bne l_rd
     pla
     sta $01
     plp
@@ -584,6 +649,14 @@ void os_markredraw(char layer_index)
 {
     c64os_arg_x = layer_index;
     __asm volatile { jsr c64os_sys_markredraw }
+}
+
+bool os_timequeue(struct C64OSTimer *timer)
+{
+    c64os_arg_x = (char)(unsigned)timer;
+    c64os_arg_y = (char)((unsigned)timer >> 8);
+    __asm volatile { jsr c64os_sys_timequeue }
+    return !c64os_arg_a;
 }
 
 void os_quitapp(void)
@@ -700,6 +773,14 @@ void os_alert(void)
     __asm volatile { jsr c64os_sys_alert }
 }
 
+void c64os_font_glyph(char *dst, char screencode)
+{
+    c64os_arg_a = screencode;
+    c64os_arg_x = (char)(unsigned)dst;
+    c64os_arg_y = (char)((unsigned)dst >> 8);
+    __asm volatile { jsr c64os_glyph_impl }
+}
+
 /* --- Direct buffer drawing: no KERNAL calls, no zero-page swaps --- */
 
 char c64os_scrcode(char petscii)
@@ -791,26 +872,31 @@ __export void c64os_init_thunk(void)
 
         // Fill the software stack with a sentinel so its high-water mark
         // can be read back with c64os_stack_free() (llvm-mos UNO pattern).
+        // Stop exactly at StackEnd: the static call frames follow it.
         lda #<StackStart
         sta c64os_stack_base
-        sta .fill + 1
+        sta l_fill + 1
         lda #>StackStart
         sta c64os_stack_base + 1
-        sta .fill + 2
+        sta l_fill + 2
         lda #<StackEnd
         sta c64os_stack_top
         lda #>StackEnd
         sta c64os_stack_top + 1
-        ldx #2            // pages; matches #pragma stacksize(512)
-        ldy #0
+    l_loop:
         lda #$a5
-    .fill:
-        sta $ffff, y
-        iny
-        bne .fill
-        inc .fill + 2
-        dex
-        bne .fill
+    l_fill:
+        sta $ffff
+        inc l_fill + 1
+        bne l_check
+        inc l_fill + 2
+    l_check:
+        lda l_fill + 1
+        cmp #<StackEnd
+        bne l_loop
+        lda l_fill + 2
+        cmp #>StackEnd
+        bne l_loop
 
         lda #<c64os_init
         sta c64os_tgt
@@ -825,24 +911,24 @@ __export void c64os_msg_thunk(void)
     /* A = message command, X = argument; reply in A, carry clear = handled */
     __asm volatile {
         // gfx.lib sends mc_rflg from its ISR. Never enter C at IRQ time.
-        cmp #MC_RFLG
-        beq .state
+        cmp #<MC_RFLG
+        beq l_state
         // setgfx can send mc_hmem inside a C menu callback. Do not reenter it.
-        cmp #MC_HMEM
-        bne .notflags
-    .state:
+        cmp #<MC_HMEM
+        bne l_notflags
+    l_state:
         clc
         rts
-    .notflags:
+    l_notflags:
         // Fullscreen input bypasses layer vectors and arrives as messages.
-        cmp #MC_KPRT
-        bne .notkey
+        cmp #<MC_KPRT
+        bne l_notkey
         jmp c64os_kprnt_thunk
-    .notkey:
-        cmp #MC_MOUS
-        bne .message
+    l_notkey:
+        cmp #<MC_MOUS
+        bne l_message
         jmp c64os_mouse_thunk
-    .message:
+    l_message:
         sta c64os_msg_cmd
         stx c64os_msg_x
         lda #<c64os_msg_glue
@@ -879,6 +965,17 @@ __export void c64os_draw_thunk(void)
     }
 }
 
+__export void c64os_timer_thunk(void)
+{
+    __asm volatile {
+        lda #<c64os_tick
+        sta c64os_tgt
+        lda #>c64os_tick
+        sta c64os_tgt + 1
+        jsr c64os_enter
+    }
+}
+
 __export void c64os_kprnt_thunk(void)
 {
     /* Notification that a printable key event is queued; carry clear = handled */
@@ -910,13 +1007,17 @@ __export void c64os_mouse_thunk(void)
 
 /* --- The application vector table at $0900 --- */
 
+/* A typedef, not an inline "(void (*)(void))" cast: Oscar64 1.32.273 (the
+ * current release) cannot parse that abstract declarator. */
+typedef void (*c64os_vector_fn)(void);
+
 #pragma data(appvec)
-__export void (* const c64os_vectors[5])(void) = {
+__export const c64os_vector_fn c64os_vectors[5] = {
     c64os_init_thunk,
     c64os_msg_thunk,
     c64os_quit_thunk,
-    (void (*)(void))C64OS_SDK_SERVICE_RAW_RTS,
-    (void (*)(void))C64OS_SDK_SERVICE_RAW_RTS
+    (c64os_vector_fn)C64OS_SDK_SERVICE_RAW_RTS,
+    (c64os_vector_fn)C64OS_SDK_SERVICE_RAW_RTS
 };
 #pragma data(data)
 

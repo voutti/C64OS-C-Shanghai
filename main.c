@@ -26,7 +26,6 @@ static struct C64OSLayer layer = {
 
 static char bitmap[8000];
 static char colors[1000];
-static char font[768];
 static struct C64OSGfxCtx gfx = {
     C64OS_GFX_HIRES, colors, 0, C_BLACK
 };
@@ -40,6 +39,66 @@ static unsigned char cursor = GAME_NONE;
 static unsigned char hint_first = GAME_NONE, hint_second = GAME_NONE;
 static char clip_left, clip_right = 40, clip_top, clip_bottom = 200;
 static const char *notice;
+static const char no_pairs[] = p"NO PAIRS - U UNDO / D NEW";
+static const char ready[] = p"CLICK TWO FREE MATCHES";
+
+/* Scoring (README "Scoring"): pairs, speed and clearing earn points; hints
+ * and undo cost them. */
+static unsigned score;
+static unsigned pair_time;   /* jiffy clock, low 16 bits, at the last pair */
+static unsigned deal_time;   /* jiffy clock / 256 (4.3 s units) at the deal */
+static bool cleared;         /* clear bonus already given for this deal */
+
+/* 16 bits of the jiffy clock: jiffies (high false) or units of 256 jiffies
+ * (high true). Host tests have no clock. */
+static unsigned clock16(bool high)
+{
+#ifdef __C64__
+    volatile unsigned char *c =
+        (volatile unsigned char *)C64OS_SDK_SERVICE_JIFFYMI - high;
+    return (unsigned)c[0] << 8 | c[1];
+#else
+    return 0;
+#endif
+}
+
+static void reset_score(void)
+{
+    score = 0;
+    cleared = false;
+    pair_time = clock16(false);
+    deal_time = clock16(true);
+}
+
+static void lose_points(unsigned points)
+{
+    score = score > points ? score - points : 0;
+}
+
+/* 10 points a pair, plus up to 20 for speed: one less per second (64
+ * jiffies) since the previous pair. Clearing the board adds 1000, plus 3600
+ * less about a point a second played; once per deal, so undoing the last
+ * pair and clearing again earns nothing more. */
+static void score_pair(void)
+{
+    unsigned now = clock16(false), seconds = (now - pair_time) >> 6;
+    pair_time = now;
+    score += seconds < 20 ? 30 - seconds : 10;
+    if (!game.remaining && !cleared) {
+        unsigned played = clock16(true) - deal_time;
+        cleared = true;
+        score += 1000 + (played < 900 ? 3600 - played * 4 : 0);
+    }
+}
+
+/* Copy the backing bitmap to $E000 only while the bitmap owns high memory.
+ * A Utility (e.g. About This App) loads its code there; never overwrite it. */
+static void upload_bitmap(void)
+{
+    if ((C64OS_HIMEM_USE & (C64OS_HIMEM_BITMAP | C64OS_SDK_SERVICE_HMEMUTIL)) ==
+        C64OS_HIMEM_BITMAP)
+        os_gfx_bitmap(bitmap);
+}
 
 static unsigned pixel_offset(unsigned x, char y)
 {
@@ -156,9 +215,30 @@ static void bitmap_text(char col, char row, const char *text)
     unsigned offset = (unsigned)row * 320 + (unsigned)col * 8;
     while (*text) {
         char code = c64os_scrcode(*text++);
-        memcpy(bitmap + offset, font + (unsigned)code * 8, 8);
+        c64os_font_glyph(bitmap + offset, code);
         offset += 8;
     }
+}
+
+/* The bottom text row, raised one pixel so it clears the frame line at
+ * Y=199: glyph line 0 goes to the last pixel line of row 23 (below every
+ * tile), lines 1-7 to lines 0-6 of row 24. Line 7 of row 24 stays the frame. */
+static void bitmap_text_bottom(char col, const char *text)
+{
+    unsigned offset = 24 * 320 + (unsigned)col * 8;
+    char glyph[8], i;
+    while (*text) {
+        c64os_font_glyph(glyph, c64os_scrcode(*text++));
+        bitmap[offset - 320 + 7] = glyph[0];
+        for (i = 1; i < 8; i++)
+            bitmap[offset + i - 1] = glyph[i];
+        offset += 8;
+    }
+}
+
+static void draw_help_bottom(void)
+{
+    bitmap_text_bottom(3, p"R NEXT SPACE PICK U UNDO H HINT");
 }
 
 static void draw_tiles(void)
@@ -175,16 +255,23 @@ static void draw_tiles(void)
     }
 }
 
+static void draw_number(char col, char row, unsigned value, char digits)
+{
+    char text[5];
+    text[digits] = 0;
+    while (digits--) {
+        text[digits] = 0x30 + value % 10;
+        value /= 10;
+    }
+    bitmap_text(col, row, text);
+}
+
 static void draw_status(void)
 {
-    char count[4];
-    count[0] = 0x30 + game.remaining / 100;
-    count[1] = 0x30 + (game.remaining / 10) % 10;
-    count[2] = 0x30 + game.remaining % 10;
-    count[3] = 0;
     bitmap_text(2, 3, p"LEFT:");
-    bitmap_text(8, 3, count);
-    bitmap_text(13, 3, p"                         ");
+    draw_number(8, 3, game.remaining, 3);
+    draw_number(33, 1, score, 4);
+    memset(bitmap + 3 * 320 + 13 * 8, 0, 25 * 8);   /* the notice field */
     bitmap_text(13, 3, notice);
 }
 
@@ -195,16 +282,25 @@ static void render_bitmap(void)
     clip_right = 40;
     clip_bottom = 200;
     memset(bitmap, 0, sizeof(bitmap));
-    bitmap_text(9, 1, p"SHANGHAI - MAHJONG");
+    bitmap_text(9, 1, p"SHANGHAI - MAHJONG  PTS:");
     bitmap_text(1, 2, p"B TEXT S SPLIT N RESTART D NEW Q QUIT");
-    bitmap_text(3, 24, p"R NEXT SPACE PICK U UNDO H HINT");
+    draw_help_bottom();
     draw_status();
     draw_tiles();
 
-    /* Single-pixel outer frame exposes clipping and bitmap addressing errors. */
-    for (y = 0; y < 200; y++) {
-        bitmap[pixel_offset(0, y)] |= 0x80;
-        bitmap[pixel_offset(319, y)] |= 1;
+    /* Single-pixel outer frame exposes clipping and bitmap addressing errors.
+     * The sides step through each character row with a pointer: Oscar64
+     * 1.32.273 hoisted the low byte of pixel_offset's result out of a
+     * "bitmap[pixel_offset(0, y)]" loop, scattering the side lines. */
+    {
+        char *row = bitmap;
+        for (y = 0; y < 25; y++) {
+            for (x = 0; x < 8; x++) {
+                row[x] |= 0x80;
+                row[312 + x] |= 1;
+            }
+            row += 320;
+        }
     }
     for (x = 0; x < 40; x++) {
         bitmap[(unsigned)x * 8] = 0xff;
@@ -289,23 +385,40 @@ static void redraw_tile_area(unsigned char index)
 {
     const struct GameTile *t = &game.tiles[index];
     char y;
-    unsigned offset, width;
+    unsigned left, width;
     /* Include adjacent rims and rounded corners, even at unaligned origins. */
     clip_left = t->x > 1 ? (t->x - 2) >> 3 : 0;
     clip_right = (t->x + GAME_DRAW_WIDTH + 9) >> 3;
     clip_top = t->y > 1 ? (t->y - 2) & 0xf8 : 0;
     clip_bottom = (t->y + GAME_DRAW_HEIGHT + 9) & 0xf8;
-    offset = (unsigned)(clip_top >> 3) * 320 + (unsigned)clip_left * 8;
+    left = (unsigned)clip_left * 8;
     width = (unsigned)(clip_right - clip_left) * 8;
-    /* Each character row is contiguous in the C64 bitmap's cell layout. */
-    for (y = clip_top; y < clip_bottom; y += 8) {
-        memset(bitmap + offset, 0, width);
-        offset += 320;
-    }
+    /* Each character row is contiguous in the C64 bitmap's cell layout.
+     * The start is computed per row with pixel_offset: Oscar64 miscompiled
+     * the previous "(clip_top >> 3) * 320 + clip_left * 8" form (the low
+     * byte came from a stale register), starting each cleared strip 4 bytes
+     * late and wiping the top lines of the next column. */
+    for (y = clip_top; y < clip_bottom; y += 8)
+        memset(bitmap + pixel_offset(left, y), 0, width);
     draw_tiles();
+    /* Clearing character row 23 also erased the raised help text's top line. */
+    if (clip_bottom > 23 * 8)
+        draw_help_bottom();
     clip_left = clip_top = 0;
     clip_right = 40;
     clip_bottom = 200;
+}
+
+/* About a quarter second on the jiffy clock (the IRQ keeps running during
+ * callbacks). Hosted and emulated tests have no clock: they skip it. */
+static void pause_briefly(void)
+{
+#if defined(__C64__) && !defined(SHANGHAI_NO_PAUSE)
+    volatile unsigned char *jiffy = (volatile unsigned char *)C64OS_SDK_SERVICE_JIFFYLO;
+    unsigned char start = *jiffy;
+    while ((unsigned char)(*jiffy - start) < 15)
+        ;
+#endif
 }
 
 static void choose_tile(unsigned char index)
@@ -321,18 +434,28 @@ static void choose_tile(unsigned char index)
     } else if (first == GAME_NONE) {
         move_highlights(index, index);
         notice = p"CHOOSE MATCHING TILE";
-    } else if (!game_match(game.tiles[first].type, game.tiles[index].type)) {
+    } else {
+        /* Show the second pick selected for a moment first, then remove the
+         * pair or deselect it. */
         move_highlights(index, first);
-        notice = p"TILES DO NOT MATCH";
-    } else if (game_remove(&game, first, index)) {
-        move_highlights(GAME_NONE, GAME_NONE);
-        redraw_tile_area(first);
-        redraw_tile_area(index);
-        notice = game.remaining == 0 ? p"YOU WIN! D NEW N RESTART" :
-                 game_has_pair(&game) ? p"PAIR REMOVED" : p"NO PAIRS - U UNDO / D NEW";
+        upload_bitmap();
+        pause_briefly();
+        if (!game_match(game.tiles[first].type, game.tiles[index].type)) {
+            /* Keep only the first pick highlighted; the keyboard cursor
+             * returns to it, so the mismatched tile is not left selected. */
+            move_highlights(first, first);
+            notice = p"NO MATCH";
+        } else if (game_remove(&game, first, index)) {
+            move_highlights(GAME_NONE, GAME_NONE);
+            score_pair();
+            notice = game.remaining == 0 ? p"YOU WIN! D NEW N RESTART" :
+                     game_has_pair(&game) ? p"PAIR REMOVED" : no_pairs;
+            redraw_tile_area(first);
+            redraw_tile_area(index);
+        }
     }
     draw_status();
-    os_gfx_bitmap(bitmap);
+    upload_bitmap();
 }
 
 static void undo_pair(void)
@@ -340,27 +463,32 @@ static void undo_pair(void)
     unsigned char first, second;
     move_highlights(GAME_NONE, GAME_NONE);
     if (game_undo(&game, &first, &second)) {
+        /* At least the pair's points (30 at most) and 50 more. */
+        lose_points(80);
+        notice = p"PAIR RESTORED";
         redraw_tile_area(first);
         redraw_tile_area(second);
-        notice = p"PAIR RESTORED";
     } else
         notice = p"NOTHING TO UNDO";
     draw_status();
-    os_gfx_bitmap(bitmap);
+    upload_bitmap();
     os_markredraw(layer.index);
 }
 
 static void show_hint(void)
 {
     unsigned char first, second;
-    move_highlights(GAME_NONE, GAME_NONE);
-    if (game_find_pair(&game, &first, &second)) {
-        set_highlights(GAME_NONE, GAME_NONE, first, second);
+    if (!game_hint(&game, &first, &second))
+        /* Off the solution: still show a pair, but it may lead nowhere. */
+        notice = game_find_pair(&game, &first, &second) ? p"OFF THE SOLUTION - U UNDO" :
+                                                          no_pairs;
+    else if (first != GAME_NONE)
         notice = p"HINT: MATCH THESE TILES";
-    } else
-        notice = game.remaining ? p"NO PAIRS - U UNDO / D NEW" : p"BOARD CLEARED";
+    if (first != GAME_NONE)   /* 100 points, or half the score if less */
+        lose_points(score < 200 ? score >> 1 : 100);
+    set_highlights(GAME_NONE, GAME_NONE, first, second);
     draw_status();
-    os_gfx_bitmap(bitmap);
+    upload_bitmap();
     os_markredraw(layer.index);
 }
 
@@ -396,7 +524,8 @@ void c64os_init(void)
 #endif
     layout = GAME_TURTLE;
     game_new(&game, deal_seed, layout);
-    notice = p"CLICK TWO FREE MATCHES";
+    reset_score();
+    notice = ready;
     os_layerpush(&layer);
     available = os_gfx_load();
     if (!available)
@@ -408,40 +537,50 @@ void c64os_willquit(void)
     os_gfx_unload();
 }
 
+/* No timers are queued: the victory dragon and its animation were removed to
+ * leave enough free pages for Utilities such as About This App. */
+void c64os_tick(void)
+{
+}
+
 void c64os_draw(void)
 {
+    static const char *const help[] = {
+        p"B bitmap  S split  Q quit",
+        p"R next tile  SPACE pick",
+        p"N restart  D new deal",
+        p"U undo  H hint (cost points)",
+        p"Match two free tiles: uncovered,",
+        p"left or right side open."
+    };
+    unsigned char i;
     if (available && !prepared) {
-        /* Draw notifications run with I/O hidden: read the actual OS font. */
-        memcpy(font, (const char *)0xd000, sizeof(font));
         memset(colors, (C_WHITE << 4) | C_BLACK, sizeof(colors));
         render_bitmap();
         prepared = true;
         install_bitmap();
-    } else if (available && C64OS_HIMEM_USE == 0) {
+    } else if (available && C64OS_HIMEM_USE == 0 &&
+               ((C64OS_REDRAW_FLAGS & C64OS_GFX_FULLSCREEN) ||
+                C64OS_GFX_SPLIT != 24)) {
+        /* Restore graphics a Utility displaced, but only while they are on
+         * screen: himemuse is also 0 while a Utility is still being loaded
+         * into $E000, and reinstalling then would overwrite its code. In
+         * text mode B/S reinstall the bitmap on demand. */
         install_bitmap();
     }
 
     c64os_clear_text(C_LGREY, ' ');
     c64os_put_text(2, 3, C_WHITE, p"SHANGHAI - MAHJONG");
-    c64os_put_text(4, 3, C_LGREY, p"144 tiles / 42 faces / 320x200 hires");
     if (!available) {
-        c64os_put_text(7, 3, C_LRED, p"Could not load gfx.lib (3 pages).");
-        c64os_put_text(9, 3, C_LGREY, p"Check the OS library and free RAM.");
-    } else {
-        c64os_put_text(7, 3, C_LGREY, p"B - toggle fullscreen bitmap");
-        c64os_put_text(9, 3, C_LGREY, p"S - toggle split screen");
-        c64os_put_text(11, 3, C_LGREY, p"R - next free tile; SPACE - pick");
-        c64os_put_text(13, 3, C_LGREY, p"Q - quit to File Manager");
-        c64os_put_text(15, 3, C_LGREY, p"N - restart; D - new solvable deal");
-        c64os_put_text(16, 3, C_LGREY, p"U - undo last pair; H - hint");
-        c64os_put_text(22, 3, C_LGREY,
-                       layout == GAME_TURTLE ? p"Layout: Turtle (menu to change)" :
-                                               p"Layout: Pyramid (menu to change)");
-        c64os_put_text(17, 3, C_MGREY, p"Click two matching free tiles.");
-        c64os_put_text(18, 3, C_MGREY, p"Free: uncovered, left OR right open.");
-        c64os_put_text(19, 3, C_MGREY, p"Any flowers match; any seasons match.");
-        c64os_put_text(20, 3, C_WHITE, notice);
+        c64os_put_text(6, 3, C_LRED, p"Could not load gfx.lib.");
+        return;
     }
+    /* One table keeps this screen small: the image has little room left. */
+    for (i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+        c64os_put_text(6 + i + (i > 3), 3, C_LGREY, help[i]);
+    c64os_put_text(16, 3, C_LGREY, layout == GAME_TURTLE ? p"Layout: Turtle" :
+                                                           p"Layout: Pyramid");
+    c64os_put_text(18, 3, C_WHITE, notice);
 }
 
 bool c64os_key(char petscii)
@@ -453,6 +592,16 @@ bool c64os_key(char petscii)
     if (!available || !prepared)
         return false;
     switch (petscii) {
+    case ACTION_NEW:
+    case ACTION_TURTLE:
+    case ACTION_PYRAMID:
+        /* Dealing takes most of a second: say so on the board first. */
+        notice = p"SHUFFLING...";
+        draw_status();
+        upload_bitmap();
+        break;
+    }
+    switch (petscii) {
     case ACTION_BITMAP:
         fullscreen();
         return true;
@@ -461,7 +610,7 @@ bool c64os_key(char petscii)
         return true;
     case ACTION_NEXT:
         move_highlights(game_next(&game, cursor), selected);
-        os_gfx_bitmap(bitmap);
+        upload_bitmap();
         return true;
     case ACTION_CHOOSE:
     case 0x50:
@@ -490,9 +639,10 @@ bool c64os_key(char petscii)
     }
     cursor = selected = GAME_NONE;
     hint_first = hint_second = GAME_NONE;
-    notice = p"CLICK TWO FREE MATCHES";
+    reset_score();
+    notice = ready;
     render_bitmap();
-    os_gfx_bitmap(bitmap);
+    upload_bitmap();
     os_markredraw(layer.index);
     return true;
 }
