@@ -546,7 +546,7 @@ void c64os_tick(void)
 void c64os_draw(void)
 {
     static const char *const help[] = {
-        p"B bitmap  S split  Q quit",
+        p"B board  S split  Q quit",
         p"R next tile  SPACE pick",
         p"N restart  D new deal",
         p"U undo  H hint (cost points)",
