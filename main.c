@@ -24,8 +24,22 @@ static struct C64OSLayer layer = {
     0
 };
 
-static char bitmap[8000];
+/* The board is drawn straight into the hires bitmap at $E000, in RAM under
+ * the KERNAL ROM. There is no 8000-byte copy in the application: that copy
+ * took 31 pages, and without them the Utilities window (and other larger
+ * Utilities) ran out of pages and jammed the machine. A Utility loads its
+ * code at $E000 and wipes the board; it is redrawn from the game state when
+ * the bitmap owns $E000 again. Writes always reach the RAM; reads need the
+ * ROM switched out (rom_out/rom_in). The tests point SHANGHAI_BITMAP at an
+ * ordinary array. */
+#ifndef SHANGHAI_BITMAP
+#define SHANGHAI_BITMAP ((char *)0xe000)
+#define SHANGHAI_BITMAP_UNDER_ROM
+#endif
+#define bitmap SHANGHAI_BITMAP
+#define BITMAP_SIZE 8000
 static char colors[1000];
+static bool drawn;           /* $E000 shows the current board */
 static struct C64OSGfxCtx gfx = {
     C64OS_GFX_HIRES, colors, 0, C_BLACK
 };
@@ -50,10 +64,11 @@ static unsigned deal_time;   /* jiffy clock / 256 (4.3 s units) at the deal */
 static bool cleared;         /* clear bonus already given for this deal */
 
 /* 16 bits of the jiffy clock: jiffies (high false) or units of 256 jiffies
- * (high true). Host tests have no clock. */
+ * (high true). Host tests have no clock; SHANGHAI_NO_CLOCK stops it in the
+ * Oscar64-emulated tests too, so their scores are deterministic. */
 static unsigned clock16(bool high)
 {
-#ifdef __C64__
+#if defined(__C64__) && !defined(SHANGHAI_NO_CLOCK)
     volatile unsigned char *c =
         (volatile unsigned char *)C64OS_SDK_SERVICE_JIFFYMI - high;
     return (unsigned)c[0] << 8 | c[1];
@@ -91,13 +106,67 @@ static void score_pair(void)
     }
 }
 
-/* Copy the backing bitmap to $E000 only while the bitmap owns high memory.
- * A Utility (e.g. About This App) loads its code there; never overwrite it. */
+/* Draw at $E000 only while the bitmap owns high memory. A Utility loads its
+ * code there (himemuse is also 0 while it is still loading); never touch it. */
+static bool own_bitmap(void)
+{
+    return (C64OS_HIMEM_USE & (C64OS_HIMEM_BITMAP | C64OS_SDK_SERVICE_HMEMUTIL)) ==
+           C64OS_HIMEM_BITMAP;
+}
+
+/* Partial updates go only onto a board that is still on screen. Otherwise
+ * they are skipped, and upload_bitmap() or c64os_draw() redraws it all. */
+static bool can_draw(void)
+{
+    if (!own_bitmap())
+        drawn = false;
+    return drawn;
+}
+
+#ifdef SHANGHAI_BITMAP_UNDER_ROM
+/* Switch the KERNAL ROM out so $E000 reads return the bitmap. Interrupts stay
+ * off meanwhile (at most one tile); the caller's I flag is restored. Only
+ * application code runs in between. */
+static char saved_port, saved_flags;
+
+static void rom_out(void)
+{
+    __asm volatile {
+        php
+        pla
+        sta saved_flags
+        sei
+        lda $01
+        sta saved_port
+        and #$f8
+        ora #$05
+        sta $01
+    }
+}
+
+static void rom_in(void)
+{
+    __asm volatile {
+        lda saved_port
+        sta $01
+        lda saved_flags
+        pha
+        plp
+    }
+}
+#else
+#define rom_out() ((void)0)
+#define rom_in() ((void)0)
+#endif
+
+static void render_bitmap(void);
+
+/* At the end of every action: if the board was lost (a Utility used $E000)
+ * and the bitmap owns $E000 again, redraw it from the game state. */
 static void upload_bitmap(void)
 {
-    if ((C64OS_HIMEM_USE & (C64OS_HIMEM_BITMAP | C64OS_SDK_SERVICE_HMEMUTIL)) ==
-        C64OS_HIMEM_BITMAP)
-        os_gfx_bitmap(bitmap);
+    if (!drawn && own_bitmap())
+        render_bitmap();
 }
 
 static unsigned pixel_offset(unsigned x, char y)
@@ -105,66 +174,202 @@ static unsigned pixel_offset(unsigned x, char y)
     return (unsigned)(y >> 3) * 320 + (x >> 3) * 8 + (y & 7);
 }
 
-static void blit_row(unsigned offset, char col, char shift,
-                     const unsigned char *pixels, bool xor_pixels)
+/* Where drawing goes: the screen bitmap, or the strip redraw_tile_area()
+ * composes a removal in before copying it to the screen in one go. */
+static char *canvas = SHANGHAI_BITMAP;
+
+/* A tile row is 22 pixels (3 source bytes, the last one's low 2 bits unused)
+ * at any x, so it lands in up to 4 bitmap bytes, 8 apart. blit_setup() does
+ * the per-tile work once (shift, column clipping, masks); blit() writes one
+ * row. Shifting right by 5-7 is done as a left shift by 3-1 of the bytes
+ * moved one place on, so no row shifts by more than 4. */
+static unsigned char bl_bits[4], bl_mask[4];
+static char bl_count, bl_left, bl_xor, bl_enable, bl_work;
+static char *bl_addr;
+
+/* $FFFFFC00 >> shift: the bitmap bits one row replaces (masked mode). */
+static const unsigned char shift_masks[8][4] = {
+    {0xff, 0xff, 0xfc, 0x00}, {0x7f, 0xff, 0xfe, 0x00},
+    {0x3f, 0xff, 0xff, 0x00}, {0x1f, 0xff, 0xff, 0x80},
+    {0x0f, 0xff, 0xff, 0xc0}, {0x07, 0xff, 0xff, 0xe0},
+    {0x03, 0xff, 0xff, 0xf0}, {0x01, 0xff, 0xff, 0xf8}
+};
+
+static void blit_setup(unsigned x, bool xor_pixels)
 {
-    unsigned char carry = 0, carry_mask = 0;
-    char i;
-    for (i = 0; i < 3; i++) {
-        unsigned char source_mask = i == 2 ? 0xfc : 0xff;
-        unsigned char bits = carry | (pixels[i] >> shift);
-        unsigned char mask = carry_mask | (source_mask >> shift);
-        if (col + i >= clip_left && col + i < clip_right) {
-            if (xor_pixels)
-                bitmap[offset] ^= bits;
-            else
-                bitmap[offset] = (bitmap[offset] & ~mask) | bits;
+    char shift = x & 7, col = x >> 3, i;
+    bl_left = shift > 4;
+    bl_count = bl_left ? 8 - shift : shift;
+    bl_xor = xor_pixels;
+    bl_enable = 0;
+    for (i = 4; i-- > 0;) {
+        bl_mask[i] = shift_masks[shift][i];
+        bl_enable <<= 1;
+        /* The fourth byte only exists when bits are shifted into it. */
+        if (bl_mask[i] && col + i >= clip_left && col + i < clip_right)
+            bl_enable |= 1;
+    }
+}
+
+#ifdef __C64__
+/* Shift bl_bits, then write each enabled byte at bl_addr + 0/8/16/24:
+ * (old & ~mask) | bits, or old ^ bits. Self-modifying absolute addressing:
+ * no zero page is used. */
+__asm blit_asm
+{
+    lda bl_enable
+    sta bl_work
+    ldx bl_count
+    beq l_ready
+    lda bl_left
+    bne l_left
+l_right:
+    lsr bl_bits
+    ror bl_bits + 1
+    ror bl_bits + 2
+    ror bl_bits + 3
+    dex
+    bne l_right
+    beq l_ready
+l_left:
+    asl bl_bits + 3
+    rol bl_bits + 2
+    rol bl_bits + 1
+    rol bl_bits
+    dex
+    bne l_left
+l_ready:
+    lda bl_addr
+    sta l_rd + 1
+    sta l_rx + 1
+    sta l_wr + 1
+    lda bl_addr + 1
+    sta l_rd + 2
+    sta l_rx + 2
+    sta l_wr + 2
+    ldx #0
+    ldy #0
+l_byte:
+    lsr bl_work
+    bcc l_next
+    lda bl_xor
+    bne l_xor
+    lda bl_mask, x
+    eor #$ff
+l_rd:
+    and $ffff, y
+    ora bl_bits, x
+    jmp l_wr
+l_xor:
+    lda bl_bits, x
+l_rx:
+    eor $ffff, y
+l_wr:
+    sta $ffff, y
+l_next:
+    tya
+    clc
+    adc #8
+    tay
+    inx
+    cpx #4
+    bne l_byte
+    rts
+}
+#endif
+
+static void blit(char *addr, unsigned char p0, unsigned char p1, unsigned char p2)
+{
+    if (bl_left) {
+        bl_bits[0] = 0;
+        bl_bits[1] = p0;
+        bl_bits[2] = p1;
+        bl_bits[3] = p2;
+    } else {
+        bl_bits[0] = p0;
+        bl_bits[1] = p1;
+        bl_bits[2] = p2;
+        bl_bits[3] = 0;
+    }
+    bl_addr = addr;
+#ifdef __C64__
+    __asm volatile { jsr blit_asm }
+#else
+    {
+        unsigned char *b = bl_bits, en = bl_enable, i;
+        for (i = bl_count; i; i--) {
+            if (bl_left) {
+                b[0] = b[0] << 1 | b[1] >> 7;
+                b[1] = b[1] << 1 | b[2] >> 7;
+                b[2] = b[2] << 1 | b[3] >> 7;
+                b[3] <<= 1;
+            } else {
+                b[3] = b[3] >> 1 | b[2] << 7;
+                b[2] = b[2] >> 1 | b[1] << 7;
+                b[1] = b[1] >> 1 | b[0] << 7;
+                b[0] >>= 1;
+            }
         }
-        carry = pixels[i] << (8 - shift);
-        carry_mask = source_mask << (8 - shift);
-        offset += 8;
+        for (i = 0; i < 4; i++, en >>= 1)
+            if (en & 1) {
+                char *dst = addr + i * 8;   /* not "p": the tests #define p */
+                *dst = bl_xor ? *dst ^ b[i] : (*dst & ~bl_mask[i]) | b[i];
+            }
     }
-    if (carry_mask && col + 3 >= clip_left && col + 3 < clip_right) {
-        if (xor_pixels)
-            bitmap[offset] ^= carry;
-        else
-            bitmap[offset] = (bitmap[offset] & ~carry_mask) | carry;
+#endif
+}
+
+/* start: the first tile that can touch this one, as game_neighbor_start()
+ * returns; draw_tiles() keeps it up to date instead of searching back. */
+static char corners_from(unsigned char index, unsigned char start)
+{
+    const struct GameTile *t = &game.tiles[index];
+    const struct GameTile *other = &game.tiles[start];
+    const struct GameTile *end = &game.tiles[GAME_TILES];
+    /* The tile's fields in locals, byte-sized where they fit: this runs for
+     * every tile of every full redraw. y + pitch stays below 256. */
+    unsigned tx = t->x, left_x = tx - GAME_PITCH_X, right_x = tx + GAME_PITCH_X;
+    unsigned char ty = t->y, tz = t->z, below = ty + GAME_PITCH_Y;
+    /* Collect covered corners and invert once at the end. Oscar64 (1.32.273
+     * and newer builds) dropped an earlier "corners &= ~3" when a later loop
+     * iteration cleared other bits, leaving top-right rounded under a tile. */
+    char covered = 0; /* Top-left, top-right, bottom-left, bottom-right bits. */
+    for (; other < end; other++) {
+        unsigned char oy = other->y;
+        unsigned ox;
+        if (other->z != tz || oy > below)
+            break;
+        if (other->removed)
+            continue;
+        ox = other->x;
+        if (ox == tx) {
+            /* Directly above or below; a side neighbour never has this x. */
+            if ((unsigned char)(oy + GAME_PITCH_Y) == ty)
+                covered |= 3;
+            if (oy == below)
+                covered |= 12;
+            continue;
+        }
+        if (oy < below && ty < (unsigned char)(oy + GAME_PITCH_Y)) {
+            if (ox == left_x) {
+                if (oy <= ty)
+                    covered |= 1;
+                if (oy >= ty)
+                    covered |= 4;
+            } else if (ox == right_x) {
+                if (oy <= ty)
+                    covered |= 2;
+                if (oy >= ty)
+                    covered |= 8;
+            }
+        }
     }
+    return ~covered & 15;
 }
 
 static char exposed_corners(unsigned char index)
 {
-    const struct GameTile *t = &game.tiles[index];
-    unsigned char i;
-    char corners = 15; /* Top-left, top-right, bottom-left, bottom-right bits. */
-    for (i = game_neighbor_start(&game, index); i < GAME_TILES; i++) {
-        const struct GameTile *other = &game.tiles[i];
-        if (other->z != t->z || other->y > t->y + GAME_PITCH_Y)
-            break;
-        if (other->removed)
-            continue;
-        if (other->y < t->y + GAME_PITCH_Y && t->y < other->y + GAME_PITCH_Y) {
-            if (other->x + GAME_PITCH_X == t->x) {
-                if (other->y <= t->y)
-                    corners &= ~1;
-                if (other->y >= t->y)
-                    corners &= ~4;
-            }
-            if (t->x + GAME_PITCH_X == other->x) {
-                if (other->y <= t->y)
-                    corners &= ~2;
-                if (other->y >= t->y)
-                    corners &= ~8;
-            }
-        }
-        if (other->x == t->x) {
-            if ((unsigned)other->y + GAME_PITCH_Y == t->y)
-                corners &= ~3;
-            if ((unsigned)t->y + GAME_PITCH_Y == other->y)
-                corners &= ~12;
-        }
-    }
-    return corners;
+    return corners_from(index, game_neighbor_start(&game, index));
 }
 
 static void trim_corners(unsigned char *pixels, char row, char corners)
@@ -179,35 +384,54 @@ static void trim_corners(unsigned char *pixels, char row, char corners)
 
 static void tile(unsigned x, char y, char type, bool highlight, char corners)
 {
-    char shift = x & 7, col = x >> 3, row;
-    unsigned offset = pixel_offset(x, y);
+    const unsigned char *ink = tile_faces[(unsigned char)type][0];
+    char *addr = canvas + pixel_offset(x, y);
+    unsigned char flip0 = 0, flip1 = 0, flip2 = 0;
+    /* Rows first..last-1 lie inside clip_top..clip_bottom; line is the
+     * pixel line within the character cell, for stepping addr. */
+    char row, line = y & 7;
+    char first = clip_top > y ? clip_top - y : 0;
+    char last = clip_bottom - y < GAME_DRAW_HEIGHT ? clip_bottom - y : GAME_DRAW_HEIGHT;
+    if (!highlight) {
+        flip0 = 0x7f;
+        flip1 = 0xff;
+        flip2 = 0xe0;
+    }
+    blit_setup(x, false);
+    rom_out();
     for (row = 0; row < GAME_DRAW_HEIGHT; row++) {
-        unsigned char pixels[3] = {0, 0, 0};
+        unsigned char p0 = 0, p1 = 0, p2 = 0;
         if (row == GAME_FACE_HEIGHT) {
-            pixels[0] = 0x3f;
-            pixels[1] = 0xff;
-            pixels[2] = 0xf8;
+            p0 = 0x3f;
+            p1 = 0xff;
+            p2 = 0xf8;
         } else if (row > 0 && row < GAME_FACE_HEIGHT - 1) {
-            const unsigned char *ink = tile_faces[(unsigned char)type][row - 1];
-            pixels[0] = ink[0] >> 1;
-            pixels[1] = (ink[0] << 7) | (ink[1] >> 1);
-            pixels[2] = (ink[1] << 7) | (ink[2] >> 1);
-            if (!highlight) {
-                pixels[0] ^= 0x7f;
-                pixels[1] ^= 0xff;
-                pixels[2] ^= 0xe0;
+            p0 = (ink[0] >> 1) ^ flip0;
+            p1 = ((ink[0] << 7) | (ink[1] >> 1)) ^ flip1;
+            p2 = ((ink[1] << 7) | (ink[2] >> 1)) ^ flip2;
+            ink += 3;
+            /* Rounded corners (as trim_corners) on the first and last face rows. */
+            if (row == 1 || row == GAME_FACE_HEIGHT - 2) {
+                char ends = row == 1 ? corners & 3 : corners >> 2;
+                if (ends & 1)
+                    p0 &= 0xbf;
+                if (ends & 2)
+                    p2 &= 0xdf;
             }
         }
-        trim_corners(pixels, row, corners);
         if (row > 1 && row < GAME_FACE_HEIGHT)
-            pixels[2] |= 0x08;
-        if (y + row >= clip_top && y + row < clip_bottom)
-            blit_row(offset, col, shift, pixels, false);
-        if (((y + row) & 7) == 7)
-            offset += 313;
-        else
-            offset++;
+            p2 |= 0x08;
+        if (row >= first && row < last)
+            blit(addr, p0, p1, p2);
+        if (line == 7) {
+            addr += 313;
+            line = 0;
+        } else {
+            addr++;
+            line++;
+        }
     }
+    rom_in();
 }
 
 static void bitmap_text(char col, char row, const char *text)
@@ -215,7 +439,7 @@ static void bitmap_text(char col, char row, const char *text)
     unsigned offset = (unsigned)row * 320 + (unsigned)col * 8;
     while (*text) {
         char code = c64os_scrcode(*text++);
-        c64os_font_glyph(bitmap + offset, code);
+        c64os_font_glyph(canvas + offset, code);
         offset += 8;
     }
 }
@@ -229,9 +453,9 @@ static void bitmap_text_bottom(char col, const char *text)
     char glyph[8], i;
     while (*text) {
         c64os_font_glyph(glyph, c64os_scrcode(*text++));
-        bitmap[offset - 320 + 7] = glyph[0];
+        canvas[offset - 320 + 7] = glyph[0];
         for (i = 1; i < 8; i++)
-            bitmap[offset + i - 1] = glyph[i];
+            canvas[offset + i - 1] = glyph[i];
         offset += 8;
     }
 }
@@ -243,15 +467,22 @@ static void draw_help_bottom(void)
 
 static void draw_tiles(void)
 {
-    unsigned char i;
+    unsigned char i, start = 0;
     for (i = 0; i < GAME_TILES; i++) {
         const struct GameTile *t = &game.tiles[i];
         if (!t->removed && (unsigned)t->x + GAME_DRAW_WIDTH > (unsigned)clip_left * 8 &&
             t->x < (unsigned)clip_right * 8 &&
-            t->y + GAME_DRAW_HEIGHT > clip_top && t->y < clip_bottom)
+            t->y + GAME_DRAW_HEIGHT > clip_top && t->y < clip_bottom) {
+            /* Tiles are sorted by layer and row, so the first possible
+             * neighbour only moves forward: the same index as
+             * game_neighbor_start(), without walking back from each tile. */
+            while (game.tiles[start].z != t->z ||
+                   game.tiles[start].y + GAME_PITCH_Y < t->y)
+                start++;
             tile(t->x, t->y, t->type,
                  i == selected || i == cursor || i == hint_first || i == hint_second,
-                 exposed_corners(i));
+                 corners_from(i, start));
+        }
     }
 }
 
@@ -268,20 +499,27 @@ static void draw_number(char col, char row, unsigned value, char digits)
 
 static void draw_status(void)
 {
+    if (!can_draw())
+        return;
     bitmap_text(2, 3, p"LEFT:");
     draw_number(8, 3, game.remaining, 3);
     draw_number(33, 1, score, 4);
-    memset(bitmap + 3 * 320 + 13 * 8, 0, 25 * 8);   /* the notice field */
+    memset(canvas + 3 * 320 + 13 * 8, 0, 25 * 8);   /* the notice field */
     bitmap_text(13, 3, notice);
 }
 
 static void render_bitmap(void)
 {
     char x, y;
+    if (!own_bitmap()) {
+        drawn = false;
+        return;
+    }
+    drawn = true;
     clip_left = clip_top = 0;
     clip_right = 40;
     clip_bottom = 200;
-    memset(bitmap, 0, sizeof(bitmap));
+    memset(canvas, 0, BITMAP_SIZE);
     bitmap_text(9, 1, p"SHANGHAI - MAHJONG  PTS:");
     bitmap_text(1, 2, p"B TEXT S SPLIT N RESTART D NEW Q QUIT");
     draw_help_bottom();
@@ -293,7 +531,8 @@ static void render_bitmap(void)
      * 1.32.273 hoisted the low byte of pixel_offset's result out of a
      * "bitmap[pixel_offset(0, y)]" loop, scattering the side lines. */
     {
-        char *row = bitmap;
+        char *row = canvas;
+        rom_out();
         for (y = 0; y < 25; y++) {
             for (x = 0; x < 8; x++) {
                 row[x] |= 0x80;
@@ -301,10 +540,11 @@ static void render_bitmap(void)
             }
             row += 320;
         }
+        rom_in();
     }
     for (x = 0; x < 40; x++) {
-        bitmap[(unsigned)x * 8] = 0xff;
-        bitmap[7680 + (unsigned)x * 8 + 7] = 0xff;
+        canvas[(unsigned)x * 8] = 0xff;
+        canvas[7680 + (unsigned)x * 8 + 7] = 0xff;
     }
 }
 
@@ -312,10 +552,11 @@ static void toggle_highlight(char chosen)
 {
     const struct GameTile *t;
     unsigned long rows[GAME_FACE_HEIGHT - 2];
-    unsigned tx, offset;
+    unsigned tx;
     unsigned char index;
-    char ty, row, shift, corners;
-    if (chosen == GAME_NONE)
+    char *addr;
+    char ty, row, corners;
+    if (chosen == GAME_NONE || !can_draw())
         return;
     t = &game.tiles[chosen];
     tx = t->x;
@@ -348,17 +589,19 @@ static void toggle_highlight(char chosen)
             rows[row - 1] &= ~mask;
     }
 
-    shift = tx & 7;
-    offset = pixel_offset(tx, ty + 1);
+    addr = canvas + pixel_offset(tx, ty + 1);
+    blit_setup(tx, true);
+    rom_out();
     for (row = 0; row < GAME_FACE_HEIGHT - 2; row++) {
         unsigned char pixels[3];
         pixels[0] = rows[row] >> 16;
         pixels[1] = rows[row] >> 8;
         pixels[2] = rows[row];
         trim_corners(pixels, row + 1, corners);
-        blit_row(offset, tx >> 3, shift, pixels, true);
-        offset += ((ty + row + 1) & 7) == 7 ? 313 : 1;
+        blit(addr, pixels[0], pixels[1], pixels[2]);
+        addr += ((ty + row + 1) & 7) == 7 ? 313 : 1;
     }
+    rom_in();
 }
 
 static void set_highlights(unsigned char next_cursor, unsigned char next_selected,
@@ -381,26 +624,47 @@ static void move_highlights(unsigned char next_cursor, unsigned char next_select
     set_highlights(next_cursor, next_selected, GAME_NONE, GAME_NONE);
 }
 
+/* Character rows a removal redraw spans: (y-2)&~7 to (y+29)&~7, at most 32
+ * pixels. The area is composed here off screen, so the cleared (black) area
+ * never shows; then it is copied to the screen in one go. */
+#define STRIP_ROWS 4
+static char strip[STRIP_ROWS * 320];
+
 static void redraw_tile_area(unsigned char index)
 {
     const struct GameTile *t = &game.tiles[index];
     char y;
     unsigned left, width;
+    char *screen = SHANGHAI_BITMAP;
+    if (!can_draw())
+        return;
     /* Include adjacent rims and rounded corners, even at unaligned origins. */
     clip_left = t->x > 1 ? (t->x - 2) >> 3 : 0;
     clip_right = (t->x + GAME_DRAW_WIDTH + 9) >> 3;
+    if (clip_right > 40)
+        clip_right = 40;
     clip_top = t->y > 1 ? (t->y - 2) & 0xf8 : 0;
     clip_bottom = (t->y + GAME_DRAW_HEIGHT + 9) & 0xf8;
     left = (unsigned)clip_left * 8;
     width = (unsigned)(clip_right - clip_left) * 8;
+    /* The strip stands in for the screen rows clip_top..clip_bottom: the same
+     * offsets, shifted up by its first row. A taller area (none is) would be
+     * drawn on screen directly. */
+    if (clip_bottom - clip_top <= STRIP_ROWS * 8)
+        canvas = strip - (unsigned)(clip_top >> 3) * 320;
     /* Each character row is contiguous in the C64 bitmap's cell layout.
      * The start is computed per row with pixel_offset: Oscar64 miscompiled
      * the previous "(clip_top >> 3) * 320 + clip_left * 8" form (the low
      * byte came from a stale register), starting each cleared strip 4 bytes
      * late and wiping the top lines of the next column. */
     for (y = clip_top; y < clip_bottom; y += 8)
-        memset(bitmap + pixel_offset(left, y), 0, width);
+        memset(canvas + pixel_offset(left, y), 0, width);
     draw_tiles();
+    if (canvas != screen) {
+        for (y = clip_top; y < clip_bottom; y += 8)
+            memcpy(screen + pixel_offset(left, y), canvas + pixel_offset(left, y), width);
+        canvas = screen;
+    }
     /* Clearing character row 23 also erased the raised help text's top line. */
     if (clip_bottom > 23 * 8)
         draw_help_bottom();
@@ -492,10 +756,11 @@ static void show_hint(void)
     os_markredraw(layer.index);
 }
 
+/* Claim $E000 for the bitmap, then draw the board there. */
 static void install_bitmap(void)
 {
     os_gfx_set(&gfx);
-    os_gfx_bitmap(bitmap);
+    render_bitmap();
 }
 
 static void fullscreen(void)
@@ -556,7 +821,6 @@ void c64os_draw(void)
     unsigned char i;
     if (available && !prepared) {
         memset(colors, (C_WHITE << 4) | C_BLACK, sizeof(colors));
-        render_bitmap();
         prepared = true;
         install_bitmap();
     } else if (available && C64OS_HIMEM_USE == 0 &&
@@ -567,7 +831,8 @@ void c64os_draw(void)
          * into $E000, and reinstalling then would overwrite its code. In
          * text mode B/S reinstall the bitmap on demand. */
         install_bitmap();
-    }
+    } else if (available && prepared)
+        upload_bitmap();   /* catch up if the board was lost */
 
     c64os_clear_text(C_LGREY, ' ');
     c64os_put_text(2, 3, C_WHITE, p"SHANGHAI - MAHJONG");

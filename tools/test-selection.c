@@ -3,7 +3,7 @@
 #include <assert.h>
 #ifdef OSCAR_NATIVE_ALL
 #include <stdlib.h>
-#pragma region(main, 0x0880, 0xcc00, , , {code, data, bss, heap, stack})
+#pragma region(main, 0x0880, 0xd000, , , {code, data, bss, heap, stack})
 #pragma heapsize(0)
 #pragma stacksize(512)
 #undef assert
@@ -15,7 +15,11 @@ static void test_fail(unsigned line)
 }
 #endif
 #define SHANGHAI_NO_PAUSE
-#include "../c64os.h"
+#define SHANGHAI_NO_CLOCK
+#include "../ccommon/c64os/oscar64/c64os.h"
+/* main.c draws straight into $E000 on the C64; here into a plain array. */
+static char test_bitmap[8000];
+#define SHANGHAI_BITMAP test_bitmap
 static char test_himem_use = C64OS_HIMEM_BITMAP;
 #undef C64OS_HIMEM_USE
 #define C64OS_HIMEM_USE test_himem_use
@@ -795,7 +799,7 @@ static void check_solution_hints(void)
     (void)off;
 }
 
-/* The host has no jiffy clock: every pair is instant (30 points) and the
+/* The tests have no jiffy clock (SHANGHAI_NO_CLOCK): every pair is instant (30 points) and the
  * clear bonus is 1000 + 3600. Undo costs 80, a hint 100 or half the score,
  * and the clear bonus is given once per deal. N and D reset the score. */
 static void play_hint_pair(void)

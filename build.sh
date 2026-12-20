@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the Oscar64-compiled C64 OS application bundle "Shanghai".
 #   ./build.sh                 build build/Shanghai/ (main.o, menu.m, about.t)
+#                              and the installable build/shanghai.car
 #   ./build.sh --deploy        also copy the bundle into the IDE64 image copy
 #   ./build.sh --deploy --run  deploy, then boot C64 OS in VICE
 # Deploy uses cfs011mount (Linux, FUSE) when available, otherwise
@@ -17,6 +18,14 @@ HDD_IMAGE="${HDD_IMAGE:-vice/c64os_ide64_c64os_1_09.hdd}"
 IDE64_CRT="${IDE64_CRT:-vice/idedos20190819-c64.crt}"
 WORK_IMAGE="${WORK_IMAGE:-build/c64os_work.hdd}"
 MOUNT_DIR=build/mnt
+# Shared C64 OS runtime (c64os.c, c64os.h, generated SDK header, SDK scripts).
+RUNTIME=ccommon/c64os/oscar64
+# Shared C64 OS build tools (ascii2petscii.py for menu.m and about.t).
+TOOLS=ccommon/c64os/tools
+# Last byte of main.o: keep $51-$74 free for Utilities and quit (see below).
+APP_END=0x4fff
+# c64os-util checkout providing scripts/car.py (CAR archive CLI).
+C64OS_UTIL_DIR="${C64OS_UTIL_DIR:-../../c64os-util}"
 
 DEPLOY=0
 RUN=0
@@ -37,16 +46,21 @@ mkdir -p build
 BUNDLE="build/$APP_NAME"
 mkdir -p "$BUNDLE"
 
-if [ ! -d sdk/c64os-dev/.git ]; then
-    ./scripts/sync-c64os-sdk.sh
+if [ ! -f "$RUNTIME/c64os.c" ]; then
+    printf 'Missing runtime %s: run git submodule update --init\n' "$RUNTIME" >&2
+    exit 1
+fi
+if [ ! -d "$RUNTIME/sdk/c64os-dev/.git" ]; then
+    "$RUNTIME/scripts/sync-c64os-sdk.sh"
 else
-    python3 scripts/generate_c64os_sdk.py
+    python3 "$RUNTIME/scripts/generate_c64os_sdk.py"
 fi
 
 # The installed compiler crashes in its size optimizer on the graphics wrappers.
-"$OSCAR64" -g -n -O1 -tm=c64 -tf=bin -rt=c64os.c -o=build/main.bin main.c game.c
+"$OSCAR64" -g -n -O1 -tm=c64 -tf=bin -i="$RUNTIME" -rt="$RUNTIME/c64os.c" \
+    -dC64OS_APP_END="$APP_END" -o=build/main.bin main.c game.c
 
-python3 - "$BUNDLE" <<'PY'
+python3 - "$BUNDLE" "$APP_END" "$TOOLS" <<'PY'
 import sys
 from pathlib import Path
 
@@ -58,8 +72,12 @@ APPBASE = 0x0900
 # the system plus gfx.lib hold $75-$7F while Shanghai runs. Utilities (About
 # This App) and quit-to-File-Manager need free pages from the same pool; with
 # too few left they fail and the machine jams. About This App holds 7 pages
-# and briefly takes 3 more while loading, so keep $68-$74 (13 pages) free.
-LIMIT = 0x6800
+# and briefly takes 3 more while loading; the Utilities window also lists
+# every installed Utility, and jammed (at $270E) with only 13 pages free.
+# The board is drawn straight into $E000 (no 8000-byte copy; a 1280-byte
+# strip composes pair removals), so the image ends at $4FFF and keeps
+# $51-$74 (36 pages) free.
+LIMIT = int(sys.argv[2], 0) + 1   # APP_END in build.sh
 end = APPBASE + len(payload)
 if end > LIMIT:
     raise SystemExit(f'main.o too large: ends at ${end:04x}, limit ${LIMIT:04x} '
@@ -72,20 +90,9 @@ if vectors[3] != 0x02B2 or vectors[4] != 0x02B2:
     raise SystemExit('freeze/thaw vectors must be raw_rts ($02B2)')
 (bundle / 'main.o').write_bytes(bytes((APPBASE & 0xFF, APPBASE >> 8)) + payload)
 
-def petscii(text):
-    out = bytearray()
-    for ch in text:
-        if ch == '\n':
-            out.append(0x0D)
-        elif 'A' <= ch <= 'Z':
-            out.append(ord(ch) + 0x80)
-        elif 'a' <= ch <= 'z':
-            out.append(ord(ch) - 0x20)
-        elif ' ' <= ch <= '@' or ch in '[]':
-            out.append(ord(ch))
-        else:
-            raise SystemExit(f'No PETSCII mapping for {ch!r}')
-    return bytes(out)
+sys.path.insert(0, sys.argv[3])
+sys.dont_write_bytecode = True
+from ascii2petscii import ascii_to_petscii as petscii
 
 menu = Path('menu.ascii').read_text()
 if not menu.endswith('\n'):
@@ -102,6 +109,29 @@ print(f'vectors: init=${vectors[0]:04x} msgcmd=${vectors[1]:04x} quit=${vectors[
 PY
 
 printf 'Bundle ready: %s\n' "$BUNDLE"
+
+# Installable CAR archive: a GENERAL archive holding a "Shanghai" directory
+# with main.o (PRG), menu.m and about.t (SEQ), as in C64OS-FMRadio. The CLI
+# takes the C64 file type from a ,prg/,seq suffix, so stage suffixed copies.
+CAR_STAGE="build/car/$APP_NAME"
+CAR_FILE="build/shanghai.car"
+if [ -f "$C64OS_UTIL_DIR/scripts/car.py" ]; then
+    # Overwrite in place, never delete and re-create: on the network share a
+    # just-deleted file or directory lingers briefly, so re-creating it fails
+    # ("File exists") or car.py does not see the new directory.
+    mkdir -p "$CAR_STAGE"
+    cp "$BUNDLE/main.o" "$CAR_STAGE/main.o,prg"
+    cp "$BUNDLE/menu.m" "$CAR_STAGE/menu.m,seq"
+    cp "$BUNDLE/about.t" "$CAR_STAGE/about.t,seq"
+    PYTHONPATH="$C64OS_UTIL_DIR" python3 -B "$C64OS_UTIL_DIR/scripts/car.py" create \
+        "$CAR_STAGE" --type general --root-name "$APP_NAME" --sort --no-recursive \
+        --output "$CAR_FILE"
+    chmod 755 "$CAR_FILE"
+    printf 'CAR created: %s\n' "$CAR_FILE"
+else
+    printf 'Skipping CAR: no car.py in %s (set C64OS_UTIL_DIR to a c64os-util checkout)\n' \
+        "$C64OS_UTIL_DIR" >&2
+fi
 
 vice_running() {
     if command -v pgrep >/dev/null 2>&1; then
