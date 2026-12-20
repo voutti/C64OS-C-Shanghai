@@ -63,9 +63,16 @@ static unsigned pair_time;   /* jiffy clock, low 16 bits, at the last pair */
 static unsigned deal_time;   /* jiffy clock / 256 (4.3 s units) at the deal */
 static bool cleared;         /* clear bonus already given for this deal */
 
-/* 16 bits of the jiffy clock: jiffies (high false) or units of 256 jiffies
- * (high true). Host tests have no clock; SHANGHAI_NO_CLOCK stops it in the
- * Oscar64-emulated tests too, so their scores are deterministic. */
+/**
+ * @brief Read 16 bits of the jiffy clock.
+ *
+ * Host tests have no clock; SHANGHAI_NO_CLOCK stops it in the
+ * Oscar64-emulated tests too, so their scores are deterministic.
+ *
+ * @param high false for the low 16 bits (jiffies), true for the middle
+ *             16 bits (units of 256 jiffies, about 4.3 s).
+ * @return The clock value, or 0 when there is no clock.
+ */
 static unsigned clock16(bool high)
 {
 #if defined(__C64__) && !defined(SHANGHAI_NO_CLOCK)
@@ -77,6 +84,12 @@ static unsigned clock16(bool high)
 #endif
 }
 
+/**
+ * @brief Start scoring a new deal or restart from zero.
+ *
+ * Clears the score and the clear-bonus flag and restarts the pair and deal
+ * timers from the current clock.
+ */
 static void reset_score(void)
 {
     score = 0;
@@ -85,15 +98,26 @@ static void reset_score(void)
     deal_time = clock16(true);
 }
 
+/**
+ * @brief Subtract a penalty from the score, stopping at zero.
+ *
+ * @param points Points to take away (hint or undo cost).
+ */
 static void lose_points(unsigned points)
 {
     score = score > points ? score - points : 0;
 }
 
-/* 10 points a pair, plus up to 20 for speed: one less per second (64
+/**
+ * @brief Award points for the pair just removed.
+ *
+ * 10 points a pair, plus up to 20 for speed: one less per second (64
  * jiffies) since the previous pair. Clearing the board adds 1000, plus 3600
  * less about a point a second played; once per deal, so undoing the last
- * pair and clearing again earns nothing more. */
+ * pair and clearing again earns nothing more.
+ *
+ * @note Call after game_remove(), so game.remaining is already updated.
+ */
 static void score_pair(void)
 {
     unsigned now = clock16(false), seconds = (now - pair_time) >> 6;
@@ -106,16 +130,29 @@ static void score_pair(void)
     }
 }
 
-/* Draw at $E000 only while the bitmap owns high memory. A Utility loads its
- * code there (himemuse is also 0 while it is still loading); never touch it. */
+/**
+ * @brief Tell whether the hires bitmap currently owns $E000.
+ *
+ * Draw at $E000 only while the bitmap owns high memory. A Utility loads its
+ * code there (himemuse is also 0 while it is still loading); never touch it.
+ *
+ * @return true if the bitmap flag is set and no Utility uses high memory.
+ */
 static bool own_bitmap(void)
 {
     return (C64OS_HIMEM_USE & (C64OS_HIMEM_BITMAP | C64OS_SDK_SERVICE_HMEMUTIL)) ==
            C64OS_HIMEM_BITMAP;
 }
 
-/* Partial updates go only onto a board that is still on screen. Otherwise
- * they are skipped, and upload_bitmap() or c64os_draw() redraws it all. */
+/**
+ * @brief Tell whether a partial update may be drawn onto the board.
+ *
+ * Partial updates go only onto a board that is still on screen. Otherwise
+ * they are skipped, and upload_bitmap() or c64os_draw() redraws it all.
+ * Clears drawn when the bitmap has lost $E000.
+ *
+ * @return true if $E000 holds the current board.
+ */
 static bool can_draw(void)
 {
     if (!own_bitmap())
@@ -124,11 +161,19 @@ static bool can_draw(void)
 }
 
 #ifdef SHANGHAI_BITMAP_UNDER_ROM
-/* Switch the KERNAL ROM out so $E000 reads return the bitmap. Interrupts stay
- * off meanwhile (at most one tile); the caller's I flag is restored. Only
- * application code runs in between. */
+/* The processor port and status flags rom_out() saves for rom_in(). */
 static char saved_port, saved_flags;
 
+/**
+ * @brief Switch the KERNAL ROM out so $E000 reads return the bitmap.
+ *
+ * Saves the processor status and the $01 port, disables interrupts and maps
+ * RAM at $E000 (I/O stays in). Interrupts stay off until rom_in() (at most
+ * one tile); the caller's I flag is restored then. Only application code
+ * runs in between.
+ *
+ * @note Without SHANGHAI_BITMAP_UNDER_ROM (tests) this is a no-op macro.
+ */
 static void rom_out(void)
 {
     __asm volatile {
@@ -144,6 +189,11 @@ static void rom_out(void)
     }
 }
 
+/**
+ * @brief Undo rom_out(): restore the $01 port and the caller's I flag.
+ *
+ * @note Without SHANGHAI_BITMAP_UNDER_ROM (tests) this is a no-op macro.
+ */
 static void rom_in(void)
 {
     __asm volatile {
@@ -161,14 +211,26 @@ static void rom_in(void)
 
 static void render_bitmap(void);
 
-/* At the end of every action: if the board was lost (a Utility used $E000)
- * and the bitmap owns $E000 again, redraw it from the game state. */
+/**
+ * @brief Redraw the board if it was lost and $E000 is available again.
+ *
+ * Called at the end of every action: if the board was lost (a Utility used
+ * $E000) and the bitmap owns $E000 again, redraw it from the game state.
+ */
 static void upload_bitmap(void)
 {
     if (!drawn && own_bitmap())
         render_bitmap();
 }
 
+/**
+ * @brief Byte offset of a pixel in the C64 hires bitmap's cell layout.
+ *
+ * @param x Pixel column, 0-319.
+ * @param y Pixel line, 0-199.
+ * @return Offset from the bitmap (or canvas) start of the byte holding the
+ *         pixel; the bit within it is not computed.
+ */
 static unsigned pixel_offset(unsigned x, char y)
 {
     return (unsigned)(y >> 3) * 320 + (x >> 3) * 8 + (y & 7);
@@ -195,6 +257,17 @@ static const unsigned char shift_masks[8][4] = {
     {0x03, 0xff, 0xff, 0xf0}, {0x01, 0xff, 0xff, 0xf8}
 };
 
+/**
+ * @brief Prepare blit() for the rows of one tile drawn at column x.
+ *
+ * Sets bl_left/bl_count (shift direction and distance), bl_mask (the bits
+ * a row replaces) and bl_enable (which of the 4 bytes exist and lie inside
+ * clip_left..clip_right).
+ *
+ * @param x Pixel column of the tile's left edge.
+ * @param xor_pixels true to XOR rows into the bitmap (highlight toggling),
+ *                   false to replace the masked bits.
+ */
 static void blit_setup(unsigned x, bool xor_pixels)
 {
     char shift = x & 7, col = x >> 3, i;
@@ -212,9 +285,21 @@ static void blit_setup(unsigned x, bool xor_pixels)
 }
 
 #ifdef __C64__
-/* Shift bl_bits, then write each enabled byte at bl_addr + 0/8/16/24:
+/**
+ * @brief Write one prepared tile row into the bitmap (6502 version of the
+ *        host loop in blit()).
+ *
+ * Shifts bl_bits, then writes each enabled byte at bl_addr + 0/8/16/24:
  * (old & ~mask) | bits, or old ^ bits. Self-modifying absolute addressing:
- * no zero page is used. */
+ * no zero page is used.
+ *
+ * @note Inputs: bl_bits[4] (row pixels, unshifted), bl_count (shift
+ *       distance, 0-4), bl_left (nonzero: shift left, else right),
+ *       bl_mask[4] (bits replaced in masked mode), bl_xor (nonzero: XOR
+ *       mode), bl_enable (bit i set: write byte i) and bl_addr (first
+ *       destination byte). Outputs: the bitmap bytes; bl_bits is left
+ *       shifted and bl_work is used as scratch. Clobbers A, X, Y.
+ */
 __asm blit_asm
 {
     lda bl_enable
@@ -278,6 +363,16 @@ l_next:
 }
 #endif
 
+/**
+ * @brief Write one 22-pixel tile row using the state set by blit_setup().
+ *
+ * On the C64 this calls blit_asm; elsewhere an equivalent C loop runs.
+ *
+ * @param addr Bitmap byte of the row's leftmost cell (the row's pixel line).
+ * @param p0 First 8 pixels of the row, MSB leftmost.
+ * @param p1 Next 8 pixels.
+ * @param p2 Last 6 pixels in the high bits; the low 2 bits are unused.
+ */
 static void blit(char *addr, unsigned char p0, unsigned char p1, unsigned char p2)
 {
     if (bl_left) {
@@ -319,8 +414,19 @@ static void blit(char *addr, unsigned char p0, unsigned char p1, unsigned char p
 #endif
 }
 
-/* start: the first tile that can touch this one, as game_neighbor_start()
- * returns; draw_tiles() keeps it up to date instead of searching back. */
+/**
+ * @brief Find which corners of a tile no same-layer neighbour covers.
+ *
+ * Exposed corners are drawn rounded. Scans forward from start until the
+ * tiles leave the tile's layer or lie below it.
+ *
+ * @param index The tile to examine.
+ * @param start The first tile that can touch this one, as
+ *              game_neighbor_start() returns; draw_tiles() keeps it up to
+ *              date instead of searching back.
+ * @return Exposed-corner bits: 1 top-left, 2 top-right, 4 bottom-left,
+ *         8 bottom-right.
+ */
 static char corners_from(unsigned char index, unsigned char start)
 {
     const struct GameTile *t = &game.tiles[index];
@@ -367,11 +473,27 @@ static char corners_from(unsigned char index, unsigned char start)
     return ~covered & 15;
 }
 
+/**
+ * @brief corners_from() for a single tile, finding its own start index.
+ *
+ * @param index The tile to examine.
+ * @return Exposed-corner bits, as corners_from().
+ */
 static char exposed_corners(unsigned char index)
 {
     return corners_from(index, game_neighbor_start(&game, index));
 }
 
+/**
+ * @brief Clear the rounded-corner pixels in one face row.
+ *
+ * Same rounding as tile() applies inline; used by toggle_highlight() so the
+ * XOR mask leaves the corner pixels alone.
+ *
+ * @param pixels The row's 3 bytes, modified in place.
+ * @param row Tile row: only 1 (top) and GAME_FACE_HEIGHT - 2 (bottom) change.
+ * @param corners Exposed-corner bits, as corners_from().
+ */
 static void trim_corners(unsigned char *pixels, char row, char corners)
 {
     char ends = row == 1 ? corners & 3 :
@@ -382,6 +504,19 @@ static void trim_corners(unsigned char *pixels, char row, char corners)
         pixels[2] &= 0xdf;
 }
 
+/**
+ * @brief Draw one tile (face, right rim and bottom rim) onto the canvas.
+ *
+ * Rows outside clip_top..clip_bottom are skipped and columns outside
+ * clip_left..clip_right are masked by blit_setup(). A normal face is drawn
+ * inverted; a highlighted one shows the ink as is.
+ *
+ * @param x Pixel column of the tile's left edge.
+ * @param y Pixel line of the tile's top edge.
+ * @param type Face index into tile_faces.
+ * @param highlight true for a selected, cursor or hint tile.
+ * @param corners Exposed-corner bits to round, as corners_from().
+ */
 static void tile(unsigned x, char y, char type, bool highlight, char corners)
 {
     const unsigned char *ink = tile_faces[(unsigned char)type][0];
@@ -434,6 +569,13 @@ static void tile(unsigned x, char y, char type, bool highlight, char corners)
     rom_in();
 }
 
+/**
+ * @brief Draw a string onto the canvas in the system font.
+ *
+ * @param col Character column, 0-39.
+ * @param row Character row, 0-24.
+ * @param text NUL-terminated PETSCII string.
+ */
 static void bitmap_text(char col, char row, const char *text)
 {
     unsigned offset = (unsigned)row * 320 + (unsigned)col * 8;
@@ -444,9 +586,16 @@ static void bitmap_text(char col, char row, const char *text)
     }
 }
 
-/* The bottom text row, raised one pixel so it clears the frame line at
- * Y=199: glyph line 0 goes to the last pixel line of row 23 (below every
- * tile), lines 1-7 to lines 0-6 of row 24. Line 7 of row 24 stays the frame. */
+/**
+ * @brief Draw a string on the bottom text row, raised one pixel.
+ *
+ * Raised so it clears the frame line at Y=199: glyph line 0 goes to the
+ * last pixel line of row 23 (below every tile), lines 1-7 to lines 0-6 of
+ * row 24. Line 7 of row 24 stays the frame.
+ *
+ * @param col Character column, 0-39.
+ * @param text NUL-terminated PETSCII string.
+ */
 static void bitmap_text_bottom(char col, const char *text)
 {
     unsigned offset = 24 * 320 + (unsigned)col * 8;
@@ -460,11 +609,23 @@ static void bitmap_text_bottom(char col, const char *text)
     }
 }
 
+/**
+ * @brief Draw the key help line at the bottom of the board.
+ *
+ * Also used by redraw_tile_area() to repair the line's top pixel row.
+ */
 static void draw_help_bottom(void)
 {
     bitmap_text_bottom(3, p"R NEXT SPACE PICK U UNDO H HINT");
 }
 
+/**
+ * @brief Draw every remaining tile that overlaps the clip rectangle.
+ *
+ * Tiles are drawn in index order (bottom layer first), so higher tiles
+ * overdraw lower ones. Highlights come from selected, cursor and the hint
+ * pair.
+ */
 static void draw_tiles(void)
 {
     unsigned char i, start = 0;
@@ -486,6 +647,14 @@ static void draw_tiles(void)
     }
 }
 
+/**
+ * @brief Draw a zero-padded decimal number onto the canvas.
+ *
+ * @param col Character column, 0-39.
+ * @param row Character row, 0-24.
+ * @param value The number; only its lowest digits are shown.
+ * @param digits Number of digits to draw, 1-4.
+ */
 static void draw_number(char col, char row, unsigned value, char digits)
 {
     char text[5];
@@ -497,6 +666,11 @@ static void draw_number(char col, char row, unsigned value, char digits)
     bitmap_text(col, row, text);
 }
 
+/**
+ * @brief Redraw the tiles-left count, the score and the notice on the board.
+ *
+ * Does nothing while the board is not on screen (see can_draw()).
+ */
 static void draw_status(void)
 {
     if (!can_draw())
@@ -508,6 +682,14 @@ static void draw_status(void)
     bitmap_text(13, 3, notice);
 }
 
+/**
+ * @brief Draw the whole board from the game state.
+ *
+ * Clears the bitmap and draws the titles, help, status, all tiles and a
+ * one-pixel frame; resets the clip rectangle to the full screen and sets
+ * drawn. Does nothing (and clears drawn) while the bitmap does not own
+ * $E000.
+ */
 static void render_bitmap(void)
 {
     char x, y;
@@ -548,6 +730,15 @@ static void render_bitmap(void)
     }
 }
 
+/**
+ * @brief Flip a tile's highlight in place by XORing its visible face.
+ *
+ * Only the face area not hidden by higher tiles is inverted, and rounded
+ * corners are left alone, so no other tile needs redrawing. Does nothing
+ * while the board is not on screen.
+ *
+ * @param chosen Tile index, or GAME_NONE for nothing.
+ */
 static void toggle_highlight(char chosen)
 {
     const struct GameTile *t;
@@ -604,6 +795,17 @@ static void toggle_highlight(char chosen)
     rom_in();
 }
 
+/**
+ * @brief Move the cursor, selection and hint highlights to new tiles.
+ *
+ * Toggles only the remaining tiles whose highlighted state changes, then
+ * stores the new indexes. Any of them may be GAME_NONE.
+ *
+ * @param next_cursor New keyboard cursor tile.
+ * @param next_selected New selected (first picked) tile.
+ * @param next_first First tile of the hint pair.
+ * @param next_second Second tile of the hint pair.
+ */
 static void set_highlights(unsigned char next_cursor, unsigned char next_selected,
                            unsigned char next_first, unsigned char next_second)
 {
@@ -619,6 +821,12 @@ static void set_highlights(unsigned char next_cursor, unsigned char next_selecte
     hint_second = next_second;
 }
 
+/**
+ * @brief Move the cursor and selection highlights and clear any hint.
+ *
+ * @param next_cursor New keyboard cursor tile, or GAME_NONE.
+ * @param next_selected New selected tile, or GAME_NONE.
+ */
 static void move_highlights(unsigned char next_cursor, unsigned char next_selected)
 {
     set_highlights(next_cursor, next_selected, GAME_NONE, GAME_NONE);
@@ -630,6 +838,16 @@ static void move_highlights(unsigned char next_cursor, unsigned char next_select
 #define STRIP_ROWS 4
 static char strip[STRIP_ROWS * 320];
 
+/**
+ * @brief Redraw the board around a tile that was removed or restored.
+ *
+ * Clips to the tile's character cells plus its neighbours' rims and
+ * rounded corners, composes them in the off-screen strip, copies the result
+ * to the screen and restores the full-screen clip rectangle. Does nothing
+ * while the board is not on screen.
+ *
+ * @param index The tile whose area to redraw (it may be removed).
+ */
 static void redraw_tile_area(unsigned char index)
 {
     const struct GameTile *t = &game.tiles[index];
@@ -673,8 +891,12 @@ static void redraw_tile_area(unsigned char index)
     clip_bottom = 200;
 }
 
-/* About a quarter second on the jiffy clock (the IRQ keeps running during
- * callbacks). Hosted and emulated tests have no clock: they skip it. */
+/**
+ * @brief Wait about a quarter second (15 jiffies).
+ *
+ * Busy-waits on the jiffy clock (the IRQ keeps running during callbacks).
+ * Hosted and emulated tests have no clock: they skip it (SHANGHAI_NO_PAUSE).
+ */
 static void pause_briefly(void)
 {
 #if defined(__C64__) && !defined(SHANGHAI_NO_PAUSE)
@@ -685,6 +907,17 @@ static void pause_briefly(void)
 #endif
 }
 
+/**
+ * @brief Pick a tile with the mouse or keyboard and act on it.
+ *
+ * Selects a free tile, deselects it when picked again, or, as the second
+ * pick, removes a matching pair (scoring it and redrawing both areas) or
+ * keeps only the first pick selected. Sets the notice and updates the
+ * status line.
+ *
+ * @param index The tile picked, or GAME_NONE (a click off the tiles) to
+ *              clear the highlights.
+ */
 static void choose_tile(unsigned char index)
 {
     unsigned char first = selected;
@@ -722,6 +955,12 @@ static void choose_tile(unsigned char index)
     upload_bitmap();
 }
 
+/**
+ * @brief Put the last removed pair back on the board (U key).
+ *
+ * Clears the highlights, costs 80 points when there is a pair to restore,
+ * redraws both tiles' areas and the status, and marks the layer for redraw.
+ */
 static void undo_pair(void)
 {
     unsigned char first, second;
@@ -739,6 +978,13 @@ static void undo_pair(void)
     os_markredraw(layer.index);
 }
 
+/**
+ * @brief Highlight a matching pair as a hint (H key).
+ *
+ * Prefers the next pair of the deal's solution; off the solution it shows
+ * any free pair and warns that it may lead nowhere. Showing a pair costs
+ * 100 points, or half the score if that is less than 200.
+ */
 static void show_hint(void)
 {
     unsigned char first, second;
@@ -756,13 +1002,19 @@ static void show_hint(void)
     os_markredraw(layer.index);
 }
 
-/* Claim $E000 for the bitmap, then draw the board there. */
+/** @brief Claim $E000 for the bitmap, then draw the board there. */
 static void install_bitmap(void)
 {
     os_gfx_set(&gfx);
     render_bitmap();
 }
 
+/**
+ * @brief Toggle between the full-screen board and the text screen (B key).
+ *
+ * Installs the bitmap first if it is not in high memory, and resets the
+ * split row to 24 (no split).
+ */
 static void fullscreen(void)
 {
     if (!(C64OS_HIMEM_USE & C64OS_HIMEM_BITMAP))
@@ -772,6 +1024,13 @@ static void fullscreen(void)
     os_markredraw(layer.index);
 }
 
+/**
+ * @brief Toggle the split screen (S key).
+ *
+ * Leaves full-screen mode and switches the split row between 5 (board
+ * below the text) and 24 (no split). Installs the bitmap first if it is
+ * not in high memory.
+ */
 static void split_screen(void)
 {
     if (!(C64OS_HIMEM_USE & C64OS_HIMEM_BITMAP))
@@ -781,6 +1040,13 @@ static void split_screen(void)
     os_markredraw(layer.index);
 }
 
+/**
+ * @brief Application initializer, called once by the runtime at launch.
+ *
+ * Seeds the deal from the jiffy clock (on the C64), deals a Turtle game,
+ * pushes the screen layer and loads gfx.lib; alerts if that fails. The
+ * bitmap itself is installed by the first c64os_draw().
+ */
 void c64os_init(void)
 {
 #ifdef __C64__
@@ -797,17 +1063,30 @@ void c64os_init(void)
         os_alert();
 }
 
+/** @brief Teardown before quitting: unload gfx.lib. */
 void c64os_willquit(void)
 {
     os_gfx_unload();
 }
 
-/* No timers are queued: the victory dragon and its animation were removed to
- * leave enough free pages for Utilities such as About This App. */
+/**
+ * @brief Timer notification; intentionally empty.
+ *
+ * No timers are queued: the victory dragon and its animation were removed
+ * to leave enough free pages for Utilities such as About This App.
+ */
 void c64os_tick(void)
 {
 }
 
+/**
+ * @brief Layer draw notification: draw the text screen.
+ *
+ * On the first call sets the colours and installs the bitmap; later it
+ * reinstalls graphics a Utility displaced, or catches up a lost board.
+ * Then draws the title, key help, layout name and notice on the text
+ * screen, or an error if gfx.lib could not be loaded.
+ */
 void c64os_draw(void)
 {
     static const char *const help[] = {
@@ -848,6 +1127,17 @@ void c64os_draw(void)
     c64os_put_text(18, 3, C_WHITE, notice);
 }
 
+/**
+ * @brief Handle a printable key; menu actions also arrive here.
+ *
+ * Q quits at any time. The other keys work once the bitmap is set up:
+ * B/S screen modes, R/SPACE/P/RETURN cursor and pick, U undo, H hint, and
+ * N/D/T/Y restart or deal (T/Y also pick the layout), which reset the
+ * highlights and score and redraw the board.
+ *
+ * @param petscii The key's PETSCII code, or a menu action code.
+ * @return true if handled; false lets the event propagate.
+ */
 bool c64os_key(char petscii)
 {
     if (petscii == 0x51) {
@@ -912,6 +1202,18 @@ bool c64os_key(char petscii)
     return true;
 }
 
+/**
+ * @brief Handle a mouse event: a left click picks the tile under it.
+ *
+ * Ignored while a Utility uses high memory, outside the visible part of
+ * the board (text-only screen or the text above a split) and for anything
+ * but a left click.
+ *
+ * @param x Pointer column in bitmap pixels, 0-319.
+ * @param y Pointer line in bitmap pixels, 0-199.
+ * @param flags Event type in the low nibble, plus modifiers.
+ * @return true if the click was handled; false lets it propagate.
+ */
 bool c64os_mouse(unsigned x, char y, char flags)
 {
     if (!available || !prepared || (C64OS_HIMEM_USE & C64OS_SDK_SERVICE_HMEMUTIL))
@@ -925,6 +1227,19 @@ bool c64os_mouse(unsigned x, char y, char flags)
     return true;
 }
 
+/**
+ * @brief Message handler for menu enquiries and menu commands.
+ *
+ * MC_MENQ reports each menu item's state: disabled before the bitmap is
+ * set up (except Quit) and Undo with no history; selected for the active
+ * screen mode and layout. MC_MNU runs the action through c64os_key(),
+ * except Quit. Other messages are left unhandled.
+ *
+ * @param cmd Message command (MC_MENQ, MC_MNU, ...).
+ * @param x The menu item's action code (ACTION_*).
+ * @param handled Set to true when the message was handled.
+ * @return MNU_DIS, MNU_SEL or MNU_ENABLED for MC_MENQ; otherwise 0.
+ */
 char c64os_msgcmd(char cmd, char x, bool *handled)
 {
     switch (cmd) {

@@ -8,6 +8,14 @@
 #pragma stacksize(512)
 #undef assert
 #define assert(condition) ((condition) ? (void)0 : test_fail(__LINE__))
+/**
+ * @brief Report a failed assertion and exit (Oscar64 build only).
+ *
+ * Replaces the standard assert() in the emulator build, where the C
+ * library assert is not usable.
+ *
+ * @param line Source line number of the failed assertion.
+ */
 static void test_fail(unsigned line)
 {
     printf("Assertion failed at line %u\n", line);
@@ -32,15 +40,30 @@ static char test_himem_use = C64OS_HIMEM_BITMAP;
 static unsigned uploads;
 static unsigned timer_queues, alerts;
 static bool timer_full;
+/** @brief Stub: ignores layer @p p (the test has no C64 OS). */
 void os_layerpush(struct C64OSLayer *p) {}
+/** @brief Stub: ignores redraw flags @p i (the test has no C64 OS). */
 void os_markredraw(char i) {}
+/** @brief Stub: quitting does nothing (the test has no C64 OS). */
 void os_quitapp(void) {}
+/** @brief Stub: pretends the graphics driver loaded; @return true. */
 bool os_gfx_load(void) { return true; }
+/** @brief Stub: unloading graphics does nothing (no C64 OS). */
 void os_gfx_unload(void) {}
+/** @brief Stub: ignores graphics context @p p (no C64 OS). */
 void os_gfx_set(const struct C64OSGfxCtx *p) {}
+/** @brief Stub: ignores graphics flags @p f (no C64 OS). */
 void os_gfx_flags(char f) {}
+/** @brief Stub: counts bitmap uploads in uploads; @p p is ignored. */
 void os_gfx_bitmap(const char *p) { uploads++; }
+/** @brief Stub: counts alert beeps in alerts (no C64 OS). */
 void os_alert(void) { alerts++; }
+/**
+ * @brief Stub: count a timer queue request and simulate its outcome.
+ *
+ * @param timer Timer to queue; its cancel flag is cleared on success.
+ * @return false when timer_full simulates a full queue, otherwise true.
+ */
 bool os_timequeue(struct C64OSTimer *timer)
 {
     timer_queues++;
@@ -49,20 +72,40 @@ bool os_timequeue(struct C64OSTimer *timer)
     timer->status &= ~C64OS_SDK_TIMERS_TCANCEL;
     return true;
 }
+/** @brief Stub: ignores clearing text to char @p c, colour @p f. */
 void c64os_clear_text(char c, char f) {}
+/** @brief Stub: ignores text @p s at row @p r, column @p c, @p color. */
 void c64os_put_text(char r, char c, char color, const char *s) {}
+/** @brief Stub: map @p c to a screen code; @return the low 6 bits. */
 char c64os_scrcode(char c) { return c & 63; }
-/* Deterministic stand-in for the OS font glyph read from RAM under I/O. */
+/**
+ * @brief Deterministic stand-in for the OS font glyph read from RAM under
+ *        I/O.
+ *
+ * @param dst Receives the 8 glyph bytes.
+ * @param code Screen code of the character; each code gets its own pattern.
+ */
 void c64os_font_glyph(char *dst, char code)
 {
     for (unsigned i = 0; i < 8; i++)
         dst[i] = (char)(((unsigned char)code * 8 + i) * 31);
 }
+/** @brief Stub: draw callback thunk, unused in the test. */
 void c64os_draw_thunk(void) {}
+/** @brief Stub: printable-key callback thunk, unused in the test. */
 void c64os_kprnt_thunk(void) {}
+/** @brief Stub: mouse callback thunk, unused in the test. */
 void c64os_mouse_thunk(void) {}
+/** @brief Stub: timer callback thunk, unused in the test. */
 void c64os_timer_thunk(void) {}
 
+/**
+ * @brief Start a Pyramid game with a fixed, known tile arrangement.
+ *
+ * Every row of every layer holds mirrored pairs (outermost tiles match),
+ * so peeling rows from both ends, highest layer first, solves the board.
+ * The last four pairs use bonus faces that match within their group.
+ */
 static void fixed_deal(void)
 {
     static const unsigned char widths[] = {12, 8, 4, 2};
@@ -88,6 +131,13 @@ static void fixed_deal(void)
         }
 }
 
+/**
+ * @brief Check that the incrementally updated bitmap matches a full redraw.
+ *
+ * Saves the current bitmap, re-renders the whole screen with
+ * render_bitmap() and asserts both are identical, printing the first
+ * differing byte offset if not.
+ */
 static void check_reference(void)
 {
     static unsigned char actual[8000];
@@ -102,6 +152,13 @@ static void check_reference(void)
     assert(!memcmp(actual, bitmap, sizeof(actual)));
 }
 
+/**
+ * @brief Check removing matching pairs at the board corners.
+ *
+ * Removes two pairs of corner tiles via choose_tile() and verifies the
+ * remaining count drops by two each time and that the partial redraws
+ * match a full redraw.
+ */
 static void check_corner_removals(void)
 {
     fixed_deal();
@@ -120,6 +177,12 @@ static void check_corner_removals(void)
     check_reference();
 }
 
+/**
+ * @brief Check that choosing the selected tile again deselects it.
+ *
+ * Verifies selection and cursor are cleared and the screen is redrawn
+ * correctly.
+ */
 static void check_deselection(void)
 {
     fixed_deal();
@@ -133,11 +196,23 @@ static void check_deselection(void)
     check_reference();
 }
 
+/**
+ * @brief Read one pixel of the hires bitmap.
+ *
+ * @param x Screen x coordinate (0-319).
+ * @param y Screen y coordinate (0-199).
+ * @return true if the pixel is set.
+ */
 static bool bitmap_pixel(unsigned x, unsigned char y)
 {
     return ((unsigned char)bitmap[pixel_offset(x, y)] & (0x80 >> (x & 7))) != 0;
 }
 
+/**
+ * @brief Set up a board with only one matching pair (tiles 0 and 11) left.
+ *
+ * Clears selection, cursor and hints and draws the board.
+ */
 static void victory_deal(void)
 {
     fixed_deal();
@@ -150,6 +225,13 @@ static void victory_deal(void)
     render_bitmap();
 }
 
+/**
+ * @brief Check clearing the last pair, the win notice, undo and restart.
+ *
+ * Verifies the win notice, that no victory picture is drawn over the empty
+ * board, that undo brings the last pair back and that restart returns to
+ * a full board with empty history, all with correct redraws.
+ */
 static void check_victory(void)
 {
     victory_deal();
@@ -174,6 +256,14 @@ static void check_victory(void)
     check_reference();
 }
 
+/**
+ * @brief Check tile edge and shadow drawing at every pixel alignment.
+ *
+ * For each of the 8 bit shifts, places a tile with right and lower
+ * neighbours and verifies the shared edge pixels, hit testing, removal of
+ * a pair and its undo, the corner where four tiles meet, highlights and a
+ * tile on a higher layer overlapping the left edge.
+ */
 static void check_tile_edges(void)
 {
     for (unsigned shift = 0; shift < 8; shift++) {
@@ -267,6 +357,13 @@ static void check_tile_edges(void)
     }
 }
 
+/**
+ * @brief Check tile corners for every combination of neighbouring tiles.
+ *
+ * For each bit shift and each of the 16 combinations of tiles above,
+ * left, right and below a centre tile, verifies which corner pixels are
+ * set and that highlighting the centre tile redraws correctly.
+ */
 static void check_exposed_corners(void)
 {
     for (unsigned shift = 0; shift < 8; shift++)
@@ -292,6 +389,15 @@ static void check_exposed_corners(void)
         }
 }
 
+/**
+ * @brief Check the game rules: free tiles, removal, hit testing and pairs.
+ *
+ * Verifies a tile is free only with an open left or right side and nothing
+ * on top (including partial overlaps by a higher tile), that only free
+ * matching distinct tiles can be removed, that game_hit() finds the top
+ * tile, and that game_next()/game_has_pair() report no moves when none
+ * are left.
+ */
 static void check_rules(void)
 {
     unsigned char i;
@@ -331,6 +437,14 @@ static void check_rules(void)
     assert(!game_has_pair(&game));
 }
 
+/**
+ * @brief Check undo, hints and restart, including their menu states.
+ *
+ * Verifies undo is disabled with no history, hints show a free matching
+ * pair without changing the selection, taking hinted pairs records
+ * history, undo restores pairs in reverse order and clears hints, restart
+ * empties history, and a hint with no available pair shows nothing.
+ */
 static void check_undo_and_hints(void)
 {
     unsigned char first, second;
@@ -398,9 +512,13 @@ static void check_undo_and_hints(void)
     check_reference();
 }
 
-/* Independently find a solution using the public rules, not the deal PRNG. */
-/* game_new leaves the order it dealt in game.history; replaying it proves the
- * deal is solvable under the real rules (game_remove checks freeness). */
+/**
+ * @brief Replay the deal order to prove the deal is solvable.
+ *
+ * Independently find a solution using the public rules, not the deal PRNG.
+ * game_new leaves the order it dealt in game.history; replaying it proves
+ * the deal is solvable under the real rules (game_remove checks freeness).
+ */
 static void replay_deal(void)
 {
     static struct GamePair order[GAME_TILES / 2];
@@ -409,8 +527,14 @@ static void replay_deal(void)
         assert(game_remove(&game, order[i].first, order[i].second));
 }
 
-/* Different seeds must move pairs around, not only relabel them, and pairs
- * must span rows and layers rather than staying inside one row. */
+/**
+ * @brief Check that random deals vary and spread pairs over the layout.
+ *
+ * Different seeds must move pairs around, not only relabel them, and pairs
+ * must span rows and layers rather than staying inside one row.
+ *
+ * @param shape Layout to deal (GAME_PYRAMID or GAME_TURTLE).
+ */
 static void check_deal_shapes(unsigned char shape)
 {
     static unsigned char partner[GAME_TILES], previous[GAME_TILES];
@@ -434,6 +558,15 @@ static void check_deal_shapes(unsigned char shape)
     assert(cross_layer > 200 && cross_row > 400);
 }
 
+/**
+ * @brief Check seeded Pyramid deals and the New and Restart actions.
+ *
+ * For several seeds, verifies the face counts (4 of each suit tile, 1 of
+ * each bonus tile), on-screen placement, that the deal is reproducible
+ * and solvable, and that undo and restart return to the initial deal.
+ * Then checks that Restart keeps the deal and New deals a different one,
+ * both clearing history, selection and hints.
+ */
 static void check_random_deals(void)
 {
     static struct GameTile initial[GAME_TILES];
@@ -503,6 +636,13 @@ static void check_random_deals(void)
     check_reference();
 }
 
+/**
+ * @brief Check that flowers and seasons match only within their group.
+ *
+ * Verifies game_match() for every face pair, then that hints, choosing
+ * and undo work for two flowers and two seasons, while a flower and a
+ * season cannot be removed.
+ */
 static void check_bonus_matching(void)
 {
     unsigned char first, second;
@@ -545,6 +685,12 @@ static void check_bonus_matching(void)
     }
 }
 
+/**
+ * @brief Check a tile half a row offset blocking two tiles beside it.
+ *
+ * A left tile straddling two rows blocks both; removing it frees them and
+ * its partial redraw erases its edge pixels.
+ */
 static void check_staggered_sides(void)
 {
     for (unsigned i = 0; i < GAME_TILES; i++)
@@ -566,6 +712,14 @@ static void check_staggered_sides(void)
     assert(!bitmap_pixel(36, 115) && !bitmap_pixel(36, 118));
 }
 
+/**
+ * @brief Remove a free matching pair, optionally through the UI.
+ *
+ * @param a First tile index.
+ * @param b Second tile index.
+ * @param draw true to choose both tiles with choose_tile() and verify the
+ *             redraws, false to call game_remove() directly.
+ */
 static void turtle_take(unsigned char a, unsigned char b, bool draw)
 {
     assert(game_free(&game, a) && game_free(&game, b));
@@ -579,6 +733,15 @@ static void turtle_take(unsigned char a, unsigned char b, bool draw)
         assert(game_remove(&game, a, b));
 }
 
+/**
+ * @brief Check the Turtle layout and switching between layouts.
+ *
+ * Verifies the layout menu states, per-layer tile counts, face counts,
+ * on-screen placement, few mirrored matching pairs, reproducible and
+ * solvable deals, freeness of key tiles, drawing a full solution and
+ * undoing it, Restart, switching to Pyramid via the menu, and that
+ * c64os_init() starts in Turtle.
+ */
 static void check_turtle(void)
 {
     static struct GameTile initial[GAME_TILES];
@@ -677,6 +840,14 @@ static void check_turtle(void)
     assert(layout == GAME_TURTLE && game.tiles[143].z == 4);
 }
 
+/**
+ * @brief Check every tile face's graphics at every pixel alignment.
+ *
+ * Verifies faces are distinct, non-empty and within their width, that
+ * each drawn tile matches its face data plus border and shadow pixel by
+ * pixel, a few face-specific features and the symmetry of the white
+ * dragon, highlight redraws, and drawing clipped to one character cell.
+ */
 static void check_tile_faces(void)
 {
     fixed_deal();
@@ -761,9 +932,14 @@ static void check_tile_faces(void)
     }
 }
 
-/* Following game_hint clears every deal. After some arbitrary (greedy) first
- * moves, a hint that still reports the repaired solution as valid must also
- * lead to a clear board. game_hint must leave the board as it found it. */
+/**
+ * @brief Check that following hints always clears the board.
+ *
+ * Following game_hint clears every deal. After some arbitrary (greedy)
+ * first moves, a hint that still reports the repaired solution as valid
+ * must also lead to a clear board. game_hint must leave the board as it
+ * found it.
+ */
 static void check_solution_hints(void)
 {
     static struct GameTile before[GAME_TILES];
@@ -799,9 +975,14 @@ static void check_solution_hints(void)
     (void)off;
 }
 
-/* The tests have no jiffy clock (SHANGHAI_NO_CLOCK): every pair is instant (30 points) and the
- * clear bonus is 1000 + 3600. Undo costs 80, a hint 100 or half the score,
- * and the clear bonus is given once per deal. N and D reset the score. */
+/**
+ * @brief Ask game_hint() for a pair and take it through choose_tile().
+ *
+ * The tests have no jiffy clock (SHANGHAI_NO_CLOCK): every pair is instant
+ * (30 points) and the clear bonus is 1000 + 3600. Undo costs 80, a hint
+ * 100 or half the score, and the clear bonus is given once per deal. N and
+ * D reset the score.
+ */
 static void play_hint_pair(void)
 {
     unsigned char first, second;
@@ -810,6 +991,11 @@ static void play_hint_pair(void)
     choose_tile(second);
 }
 
+/**
+ * @brief Check the score for pairs, undo, hints, clearing and restart.
+ *
+ * Uses the scoring rules described at play_hint_pair().
+ */
 static void check_scoring(void)
 {
     unsigned char first, second;
@@ -839,6 +1025,15 @@ static void check_scoring(void)
     assert(score == 0);
 }
 
+/**
+ * @brief Run all checks, then solve the fixed deal through the UI.
+ *
+ * After the individual checks, verifies choosing blocked and mismatched
+ * tiles, highlighting every tile, a complete known solution with Next,
+ * the win notice and that undoing every pair restores the full board.
+ *
+ * @return 0 on success (failed assertions abort the program).
+ */
 int main(void)
 {
     unsigned char i;
